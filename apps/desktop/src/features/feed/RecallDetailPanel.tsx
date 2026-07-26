@@ -1,0 +1,176 @@
+import { useEffect, useState } from "react";
+import type {
+  AnalysisSourceKind,
+  FeedbackAction,
+  NegativeFeedbackReason,
+  RecallDetailView,
+  RecallItemView,
+} from "../../shared/commands/contracts";
+import { formatDuration } from "./RecallCard";
+
+type RecallDetailPanelProps = {
+  item: RecallItemView | null;
+  detail: RecallDetailView | null;
+  isLoading: boolean;
+  isAnalyzing: boolean;
+  isSubmitting: boolean;
+  onOpen: (item: RecallItemView) => void;
+  onFeedback: (
+    itemId: string,
+    action: FeedbackAction,
+    reason?: NegativeFeedbackReason,
+  ) => void;
+};
+
+const sourceLabels: Record<AnalysisSourceKind, string> = {
+  subtitle: "B 站已有字幕",
+  bilibili_ai_subtitle: "B 站站内 AI 字幕",
+  bilibili_ai_summary: "B 站站内 AI 总结",
+  metadata: "基于简介与标签整理",
+  fixture: "演示内容",
+  pending: "等待分析",
+};
+
+const feedbackActions: ReadonlyArray<{ action: FeedbackAction; label: string }> = [
+  { action: "mastered", label: "已掌握" },
+  { action: "later", label: "以后再看" },
+  { action: "outdated", label: "已过时" },
+];
+
+const negativeReasons: ReadonlyArray<{
+  reason: NegativeFeedbackReason;
+  label: string;
+}> = [
+  { reason: "item_only", label: "只是不想看这条" },
+  { reason: "topic", label: "不喜欢这个主题" },
+  { reason: "format", label: "不喜欢这种形式" },
+  { reason: "creator", label: "不喜欢这个作者" },
+];
+
+export function RecallDetailPanel({
+  item,
+  detail,
+  isLoading,
+  isAnalyzing,
+  isSubmitting,
+  onOpen,
+  onFeedback,
+}: RecallDetailPanelProps) {
+  const [showNegativeReasons, setShowNegativeReasons] = useState(false);
+
+  useEffect(() => {
+    setShowNegativeReasons(false);
+  }, [item?.id]);
+
+  if (!item) {
+    return <div className="detail-empty"><span>○</span><h2>从一条未尽开始</h2><p>选择左侧内容，重新接上当时的兴趣。</p></div>;
+  }
+
+  const sourceKind = detail?.sourceKind ?? "pending";
+  const overview = detail?.overview ?? item.summary;
+  const platformLabel = {
+    bilibili: "B 站",
+    zhihu: "知乎",
+    douyin: "抖音",
+    xiaohongshu: "小红书",
+  }[item.platform];
+
+  return (
+    <article className="detail-panel" aria-busy={isLoading || isAnalyzing}>
+      <div className="detail-cover">
+        <div className="detail-cover-fallback">{item.tags[0] ?? "未尽"}</div>
+        {item.coverUrl ? (
+          <img
+            alt={`${item.title}的内容封面`}
+            onError={(event) => { event.currentTarget.hidden = true; }}
+            src={item.coverUrl.replace(/^http:/, "https:")}
+          />
+        ) : null}
+        <span>{item.durationSeconds > 0 ? formatDuration(item.durationSeconds) : platformLabel}</span>
+      </div>
+
+      <div className="detail-body">
+        {isAnalyzing ? (
+          <div className="detail-analysis-status">
+            <span />
+            {item.platform === "bilibili"
+              ? "正在获取可用字幕并生成完整整理…"
+              : "正在根据平台提供的内容信息生成完整整理…"}
+          </div>
+        ) : null}
+        <div className="detail-kicker">
+          <span>{item.reason}</span>
+          <em className={detail?.analysisQuality === "limited" ? "limited" : ""}>
+            {sourceLabels[sourceKind]}
+          </em>
+        </div>
+        <h1>{item.title}</h1>
+        <p className="detail-creator">{platformLabel} · {item.creator}</p>
+
+        <div className="detail-actions">
+          <button className="watch-button" onClick={() => onOpen(item)} type="button">
+            <span>↗</span> 查看原内容
+          </button>
+          <div className="detail-feedback" aria-label="处理这条内容">
+            {feedbackActions.map(({ action, label }) => (
+              <button
+                disabled={isSubmitting}
+                key={action}
+                onClick={() => onFeedback(item.id, action)}
+                type="button"
+              >{label}</button>
+            ))}
+            <button
+              aria-expanded={showNegativeReasons}
+              disabled={isSubmitting}
+              onClick={() => setShowNegativeReasons((current) => !current)}
+              type="button"
+            >
+              不感兴趣
+            </button>
+          </div>
+        </div>
+        {showNegativeReasons ? (
+          <div className="negative-reasons" aria-label="选择不感兴趣的原因">
+            <span>减少哪一类推荐？</span>
+            {negativeReasons.map(({ reason, label }) => (
+              <button
+                disabled={isSubmitting}
+                key={reason}
+                onClick={() => onFeedback(item.id, "not_interested", reason)}
+                type="button"
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+        ) : null}
+
+        <section className="summary-section">
+          <div className="section-heading"><span>01</span><h2>内容概览</h2></div>
+          <p>{isLoading ? "正在读取本地总结…" : overview ?? "正在准备这条内容的系统总结。"}</p>
+        </section>
+
+        <section className="summary-section">
+          <div className="section-heading"><span>02</span><h2>关键要点</h2></div>
+          {detail?.keyPoints.length ? (
+            <ol className="key-points">
+              {detail.keyPoints.map((point, index) => (
+                <li key={`${index}-${point}`}><span>{String(index + 1).padStart(2, "0")}</span><p>{point}</p></li>
+              ))}
+            </ol>
+          ) : <p className="detail-placeholder">{isAnalyzing ? (item.platform === "bilibili" ? "正在从字幕中提取关键要点…" : "正在从内容信息中提取关键要点…") : "正在等待完整整理。"}</p>}
+        </section>
+
+        <section className="worth-section">
+          <div><span>✦</span><h2>为什么现在值得看</h2></div>
+          <p>{detail?.worthWatching ?? (isAnalyzing ? "正在判断内容价值和适合的使用场景…" : "正在等待完整整理。")}</p>
+        </section>
+
+        <div className="detail-tags">
+          {item.tags.map((tag) => <span key={tag}>#{tag}</span>)}
+        </div>
+      </div>
+    </article>
+  );
+}

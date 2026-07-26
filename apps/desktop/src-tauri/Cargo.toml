@@ -1,0 +1,29 @@
+[package]
+name = "bili-recall"
+version = "0.1.0"
+description = "A local-first cross-platform collection recall desktop app"
+authors = ["bennjay"]
+edition = "2024"
+
+[lib]
+name = "bili_recall_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2.6.3", features = [] }
+
+[dependencies]
+async-trait = "0.1"
+chrono = { version = "0.4", features = ["serde"] }
+reqwest = { version = "0.13", default-features = false, features = ["form", "json", "query", "rustls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+sqlx = { version = "0.9.0", features = ["runtime-tokio", "sqlite", "migrate"] }
+tauri = { version = "2.11.5", features = [] }
+tauri-plugin-opener = "2.5.4"
+thiserror = "2"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["fmt"] }
+uuid = { version = "1", features = ["serde", "v4"] }

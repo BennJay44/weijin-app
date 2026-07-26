@@ -1,0 +1,208 @@
+<div align="center">
+  <img src="apps/desktop/src-tauri/icons/icon.png" width="112" alt="未尽 Logo">
+  <h1>未尽</h1>
+  <p><strong>把值得的，再捡回来。</strong></p>
+  <p>一个本地优先的桌面应用，重新推荐那些收藏过、想看却没看完，或看过但还没有真正沉淀的内容。</p>
+  <p>
+    <img src="https://img.shields.io/badge/platform-macOS-272420?style=flat-square" alt="macOS">
+    <img src="https://img.shields.io/badge/Tauri-2-B34A3B?style=flat-square" alt="Tauri 2">
+    <img src="https://img.shields.io/badge/license-MIT-56705F?style=flat-square" alt="MIT License">
+  </p>
+</div>
+
+![未尽主界面](docs/assets/weijin-overview.jpg)
+
+> [!NOTE]
+> 未尽目前是一个 macOS 优先的个人工具，仍处于早期阶段。平台接入保持只读、低速，并可能随第三方页面或接口变化而需要调整。
+
+## 为什么是「未尽」
+
+我们在 B 站、知乎、抖音和小红书收藏了很多当时觉得“以后一定会看”的内容。
+
+但收藏通常只是把内容从信息流移进另一个更难被打开的角落。时间一长，我们甚至忘了当时为什么收藏它。真正的痛点不是缺少一个更大的收藏夹，而是：
+
+- 有价值的旧内容不会在合适的时候重新出现；
+- 没看、没看完和看过但没吸收的内容混在一起；
+- 收藏越来越多，却很难判断下一条真正值得投入时间的是什么；
+- 普通的“不感兴趣”过于粗暴，无法区分不喜欢主题、形式、作者，还是只不想看这一条。
+
+未尽不是另一个“把所有东西收进来”的工具。它更关心收藏之后发生什么。
+
+## 它怎么帮你
+
+| 阶段 | 未尽做什么 |
+|---|---|
+| 同步 | 只读导入多个平台的收藏、稍后再看和可获得的观看进度 |
+| 整理 | 使用可配置的 AI 服务生成短摘要、系统概览、关键要点、标签和观看价值 |
+| 拾回 | 将旧收藏、近期兴趣与少量探索内容混成一批克制的推荐 |
+| 学习 | 通过“已掌握 / 以后再看 / 已过时 / 不感兴趣”逐步调整后续推荐 |
+
+## 当前能力
+
+### 多平台收藏
+
+- **B 站**：稍后再看、收藏夹、近期观看进度；
+- **知乎**：收藏夹中的回答与文章；
+- **抖音**：收藏视频；
+- **小红书**：收藏笔记。
+
+登录会话保存在本机，应用重启后会复用仍然有效的状态。
+
+### AI 内容整理
+
+- 左栏生成适合快速判断的一到两句摘要和自动标签；
+- 右栏提供内容概览、3–6 个关键要点，以及“为什么现在值得看”；
+- B 站优先使用可获得的字幕或站内总结，其他情况回退到标题、简介和标签；
+- 生成结果带有来源一致性校验，发现内容与当前收藏不匹配时不会覆盖已有可信结果；
+- 整理任务持久化、低速执行，退出再打开不会把已经完成的内容全部重做。
+
+### 重新推荐
+
+候选充足时，每批 12 条内容由以下部分组成：
+
+- 8 条值得重新打开的旧收藏；
+- 3 条最近收藏、兴趣仍然新鲜的内容；
+- 1 条用于避免兴趣越来越窄的探索内容。
+
+为了减少重复：
+
+- 未操作的推荐 5 天内不再出现；
+- 打开过的内容 20 天内不再出现；
+- 每次启动生成一批，也可以手动点击“换一批”。
+
+### 可解释的反馈
+
+“不感兴趣”可以进一步选择：
+
+- 只是不想看这一条；
+- 不喜欢这个主题；
+- 不喜欢这种内容形式；
+- 不喜欢这个作者。
+
+负反馈会逐渐降低同类内容的排序，但不会因为一次操作永久封死整个兴趣方向；操作后也可以立即撤销。
+
+## 本地优先与隐私
+
+- 收藏、推荐记录、反馈和 AI 整理结果保存在本地 SQLite；
+- 平台登录信息与 AI API Key 保存在当前用户可读的本地秘密文件中，不进入 SQLite、前端状态或日志；
+- macOS / Unix 下秘密目录权限为 `0700`，文件权限为 `0600`；
+- 应用不会下载收藏对应的音视频；
+- 只有在设置页明确同意后，才会把待整理的内容文本发送给你配置的 AI 服务；
+- 不会启动对局域网开放的 Web 服务。
+
+> [!IMPORTANT]
+> 未尽目前不使用系统钥匙串，以避免个人工具频繁弹出权限确认。同一系统用户下，能够读取应用数据目录的其他程序理论上也能读取这些本地秘密，请只在可信设备上使用。
+
+## 本地运行
+
+### 环境要求
+
+- macOS 13 或更新版本；
+- Node.js 与 npm；
+- Rust stable；
+- Xcode Command Line Tools；
+- [Tauri 2 系统依赖](https://v2.tauri.app/start/prerequisites/)。
+
+### 启动开发版本
+
+```bash
+git clone https://github.com/BennJay44/weijin-app.git
+cd weijin-app
+npm install
+npm run tauri -- dev
+```
+
+### 构建 macOS 应用
+
+```bash
+npm run tauri -- build
+```
+
+构建完成后可以在以下目录找到应用：
+
+```text
+apps/desktop/src-tauri/target/release/bundle/macos/未尽.app
+```
+
+### 配置 AI
+
+打开应用的“设置 → AI 整理”，填写兼容 OpenAI 接口格式的：
+
+- 服务地址；
+- 模型名称；
+- API Key；
+- 内容发送授权。
+
+当前主要使用 DeepSeek 兼容服务进行真实验证，但 Provider 地址与模型名称可以自行配置。
+
+## 技术架构
+
+```text
+React + TypeScript
+        │
+        ▼
+Tauri Commands
+        │
+        ├── 平台只读同步
+        ├── 推荐与反馈服务
+        ├── 持久化低速 AI 队列
+        └── SQLite + 本地秘密文件
+```
+
+- **界面**：React 19、TypeScript、Vite；
+- **桌面壳层**：Tauri 2；
+- **核心逻辑**：Rust；
+- **存储**：SQLite migrations；
+- **AI**：OpenAI-compatible HTTPS Provider；
+- **原则**：桌面优先、本地优先、失败可恢复、结果可追溯。
+
+主要目录：
+
+```text
+apps/desktop/src/                 React 界面与命令边界
+apps/desktop/src-tauri/src/       Rust 领域、服务与平台适配
+apps/desktop/src-tauri/migrations SQLite 数据迁移
+docs/assets/                      公开演示素材
+```
+
+## 开发与验证
+
+```bash
+npm run lint
+npm run typecheck
+npm run test
+npm run build
+
+cargo fmt --check --manifest-path apps/desktop/src-tauri/Cargo.toml
+cargo clippy --manifest-path apps/desktop/src-tauri/Cargo.toml --all-targets --all-features -- -D warnings
+cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml
+```
+
+## 当前边界
+
+- 目前只完成 macOS 的真实构建与验收，Windows 和 Linux 尚未实机验证；
+- 平台个人收藏接口并非稳定的官方开放契约，可能需要持续维护；
+- 没有字幕或正文时，只能基于平台可取得的标题、简介和标签整理；
+- 尚未提供签名、公证后的安装包，也没有 Homebrew 分发；
+- 当前是单用户、本地优先工具，不包含账号系统和云端同步。
+
+## 接下来
+
+- [ ] 用摘要、标签与 Embedding 提升旧收藏的语义召回；
+- [ ] 增加可搜索、可筛选的内容库；
+- [ ] 探索无字幕内容的可靠整理方案；
+- [ ] 支持本地模型，进一步降低云端依赖；
+- [ ] 完成 Windows 与 Linux 的构建和交互适配；
+- [ ] 提供签名后的 macOS Release。
+
+## 项目缘起
+
+这个项目最初受到 [Karakeep](https://github.com/karakeep-app/karakeep) 的启发。Karakeep 解决的是“如何更好地保存和整理”，未尽想继续追问一步：
+
+> 收藏以后，怎样让真正有价值的内容在合适的时候重新回来？
+
+产品仍在快速迭代，欢迎通过 Issue 分享真实使用场景、平台适配问题和推荐体验。
+
+## License
+
+[MIT](LICENSE) © 2026 BennJay44

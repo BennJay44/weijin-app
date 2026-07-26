@@ -1,0 +1,157 @@
+export type CandidatePool =
+  | "old_rediscovery"
+  | "recent_save"
+  | "exploration";
+
+export type AnalysisQuality = "full" | "limited" | "pending";
+export type ContentPlatform = "bilibili" | "zhihu" | "douyin" | "xiaohongshu";
+
+export type AnalysisSourceKind =
+  | "subtitle"
+  | "bilibili_ai_subtitle"
+  | "bilibili_ai_summary"
+  | "metadata"
+  | "fixture"
+  | "pending";
+
+export type FeedbackAction =
+  | "mastered"
+  | "later"
+  | "outdated"
+  | "not_interested";
+
+export type NegativeFeedbackReason =
+  | "item_only"
+  | "topic"
+  | "format"
+  | "creator";
+
+export type RecallItemView = {
+  id: string;
+  platform: ContentPlatform;
+  externalId: string;
+  title: string;
+  creator: string;
+  coverUrl: string | null;
+  durationSeconds: number;
+  progressRatio: number;
+  summary: string | null;
+  tags: string[];
+  sources: string[];
+  pool: CandidatePool;
+  reason: string;
+  analysisQuality: AnalysisQuality;
+  contentUrl: string;
+};
+
+export type FeedView = {
+  generationId: string;
+  algorithmVersion: string;
+  limitedByCooldown: boolean;
+  items: RecallItemView[];
+};
+
+export type RecallDetailView = {
+  itemId: string;
+  overview: string | null;
+  keyPoints: string[];
+  worthWatching: string | null;
+  analysisQuality: AnalysisQuality;
+  sourceKind: AnalysisSourceKind;
+};
+
+export type FeedbackInput = {
+  itemId: string;
+  action: FeedbackAction;
+  deferDays?: number;
+  reason?: NegativeFeedbackReason;
+};
+
+export type FeedbackView = {
+  eventId: string;
+  itemId: string;
+  state: "pending" | "mastered" | "outdated" | "not_interested";
+  deferredUntil: string | null;
+};
+
+export type UndoFeedbackInput = {
+  eventId: string;
+};
+
+export type CommandErrorShape = {
+  code: string;
+  message: string;
+  details?: string | null;
+  operationId: string;
+};
+
+export type BilibiliAuthStatus = {
+  connected: boolean;
+  userId: string | null;
+  displayName: string | null;
+};
+
+export type ZhihuAuthStatus = BilibiliAuthStatus;
+export type DouyinAuthStatus = BilibiliAuthStatus;
+export type XiaohongshuAuthStatus = BilibiliAuthStatus;
+
+export type QrLoginView = {
+  qrUrl: string;
+  expiresAt: string;
+};
+
+export type QrPollState =
+  | "waiting_for_scan"
+  | "waiting_for_confirmation"
+  | "expired"
+  | "authorized";
+
+export type QrPollView = {
+  state: QrPollState;
+  auth: BilibiliAuthStatus | null;
+};
+
+export type SyncSummaryView = {
+  importedCount: number;
+  sourceCount: number;
+  warningCount: number;
+  syncedAt: string;
+};
+
+export type AiSettingsView = {
+  provider: string;
+  baseUrl: string;
+  model: string;
+  configured: boolean;
+  enabled: boolean;
+};
+
+export type SaveCloudAiSettingsInput = {
+  baseUrl: string;
+  model: string;
+  apiKey?: string;
+  privacyConsent: boolean;
+};
+
+export type AnalysisBatchView = {
+  analyzedCount: number;
+  failedCount: number;
+  skippedCount: number;
+  queuedCount: number;
+};
+
+export type AnalysisQueueStatusView = {
+  totalCount: number;
+  completedCount: number;
+  remainingCount: number;
+  queuedCount: number;
+  runningCount: number;
+  failedCount: number;
+};
+
+export type AnalysisCardUpdateView = {
+  itemId: string;
+  summary: string | null;
+  tags: string[];
+  analysisQuality: AnalysisQuality;
+};

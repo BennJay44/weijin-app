@@ -1,0 +1,362 @@
+import { invoke } from "@tauri-apps/api/core";
+import { openUrl } from "@tauri-apps/plugin-opener";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  AppCommandError,
+  analyzeLibraryBatch,
+  analyzeRecallItem,
+  getAnalysisCardUpdates,
+  getAnalysisQueueStatus,
+  getAiSettings,
+  getBilibiliAuthStatus,
+  getFeed,
+  getRecallDetail,
+  normalizeCommandError,
+  openContentUrl,
+  openRecallItem,
+  pollBilibiliQrLogin,
+  prioritizeAnalysisItems,
+  saveCloudAiSettings,
+  startBilibiliQrLogin,
+  submitFeedback,
+  syncBilibiliLibrary,
+  undoFeedback,
+} from "./client";
+
+vi.mock("@tauri-apps/api/core", () => ({
+  invoke: vi.fn(),
+}));
+
+vi.mock("@tauri-apps/plugin-opener", () => ({
+  openUrl: vi.fn(),
+}));
+
+const mockedOpenUrl = vi.mocked(openUrl);
+const mockedInvoke = vi.mocked(invoke);
+
+beforeEach(() => {
+  mockedOpenUrl.mockReset();
+  mockedInvoke.mockReset();
+});
+
+describe("AI Provider 命令", () => {
+  it("只把 API Key 传给保存命令，查询结果只返回脱敏状态", async () => {
+    mockedInvoke
+      .mockResolvedValueOnce({
+        provider: "deepseek",
+        baseUrl: "https://api.deepseek.com",
+        model: "deepseek-v4-flash",
+        configured: false,
+        enabled: false,
+      })
+      .mockResolvedValueOnce({
+        provider: "deepseek",
+        baseUrl: "https://api.deepseek.com",
+        model: "deepseek-v4-flash",
+        configured: true,
+        enabled: true,
+      })
+      .mockResolvedValueOnce({ analyzedCount: 5, failedCount: 0, skippedCount: 0, queuedCount: 1 });
+
+    const before = await getAiSettings();
+    expect(before).not.toHaveProperty("apiKey");
+    await saveCloudAiSettings({
+      baseUrl: "https://api.deepseek.com",
+      model: "deepseek-v4-flash",
+      apiKey: "test-only-secret",
+      privacyConsent: true,
+    });
+    await analyzeLibraryBatch(5);
+
+    expect(mockedInvoke.mock.calls).toEqual([
+      ["get_ai_settings"],
+      ["save_cloud_ai_settings", {
+        input: {
+          baseUrl: "https://api.deepseek.com",
+          model: "deepseek-v4-flash",
+          apiKey: "test-only-secret",
+          privacyConsent: true,
+        },
+      }],
+      ["analyze_library_batch", { limit: 5 }],
+    ]);
+  });
+});
+
+describe("推荐详情命令", () => {
+  it("只传内容 ID 并返回标准化分析来源", async () => {
+    mockedInvoke.mockResolvedValueOnce({
+      itemId: "entry-1",
+      overview: "系统概览",
+      keyPoints: ["一", "二", "三"],
+      worthWatching: "适合快速建立框架",
+      analysisQuality: "full",
+      sourceKind: "bilibili_ai_subtitle",
+    });
+
+    await expect(getRecallDetail("entry-1")).resolves.toMatchObject({
+      sourceKind: "bilibili_ai_subtitle",
+    });
+    expect(mockedInvoke).toHaveBeenCalledWith("get_recall_detail", {
+      itemId: "entry-1",
+    });
+  });
+
+  it("按内容 ID 请求补全当前条目的结构化分析", async () => {
+    mockedInvoke.mockResolvedValueOnce({
+      analyzedCount: 1,
+      failedCount: 0,
+      skippedCount: 0,
+      queuedCount: 0,
+    });
+
+    await expect(analyzeRecallItem("entry-1")).resolves.toMatchObject({
+      analyzedCount: 1,
+    });
+    expect(mockedInvoke).toHaveBeenCalledWith("analyze_recall_item", {
+      itemId: "entry-1",
+    });
+  });
+});
+
+describe("推荐 V3 命令", () => {
+  it("读取固定批次并只传类型化负反馈原因", async () => {
+    mockedInvoke
+      .mockResolvedValueOnce({
+        generationId: "generation-1",
+        algorithmVersion: "recall-v3-local-learning",
+        limitedByCooldown: false,
+        items: [],
+      })
+      .mockResolvedValueOnce({
+        eventId: "feedback-1",
+        itemId: "entry-1",
+        state: "not_interested",
+        deferredUntil: null,
+      });
+
+    await getFeed();
+    await submitFeedback({
+      itemId: "entry-1",
+      action: "not_interested",
+      reason: "format",
+    });
+
+    expect(mockedInvoke.mock.calls).toEqual([
+      ["get_feed"],
+      ["submit_feedback", {
+        input: {
+          itemId: "entry-1",
+          action: "not_interested",
+          reason: "format",
+        },
+      }],
+    ]);
+  });
+
+  it("撤销命令只发送反馈事件 ID", async () => {
+    mockedInvoke.mockResolvedValueOnce({
+      eventId: "feedback-1",
+      itemId: "entry-1",
+      state: "pending",
+      deferredUntil: null,
+    });
+
+    await undoFeedback({ eventId: "feedback-1" });
+
+    expect(mockedInvoke).toHaveBeenCalledWith("undo_feedback", {
+      input: { eventId: "feedback-1" },
+    });
+  });
+});
+
+describe("持久化后台整理命令", () => {
+  it("只传当前动态 ID，并读取脱敏进度与卡片更新", async () => {
+    const status = {
+      totalCount: 1200,
+      completedCount: 12,
+      remainingCount: 1188,
+      queuedCount: 1188,
+      runningCount: 0,
+      failedCount: 0,
+    };
+    mockedInvoke
+      .mockResolvedValueOnce(status)
+      .mockResolvedValueOnce(status)
+      .mockResolvedValueOnce([
+        {
+          itemId: "entry-1",
+          summary: "已完成摘要",
+          tags: ["王者荣耀"],
+          analysisQuality: "limited",
+        },
+      ]);
+
+    await prioritizeAnalysisItems(["entry-1", "entry-2"]);
+    await getAnalysisQueueStatus();
+    await getAnalysisCardUpdates(["entry-1", "entry-2"]);
+
+    expect(mockedInvoke.mock.calls).toEqual([
+      ["prioritize_analysis_items", { itemIds: ["entry-1", "entry-2"] }],
+      ["get_analysis_queue_status"],
+      ["get_analysis_card_updates", { itemIds: ["entry-1", "entry-2"] }],
+    ]);
+  });
+});
+
+describe("normalizeCommandError", () => {
+  it("保留后端提供的安全错误字段", () => {
+    const error = normalizeCommandError({
+      code: "invalid_transition",
+      message: "当前内容已经处理完成",
+      details: null,
+      operationId: "op-123",
+    });
+
+    expect(error).toBeInstanceOf(AppCommandError);
+    expect(error.code).toBe("invalid_transition");
+    expect(error.operationId).toBe("op-123");
+  });
+
+  it("把未知值转换为统一错误", () => {
+    const error = normalizeCommandError("broken");
+
+    expect(error.code).toBe("unexpected_error");
+    expect(error.message).toBe("应用遇到了未知错误，请稍后重试");
+  });
+
+  it("不向界面泄露底层异常正文", () => {
+    const error = normalizeCommandError(
+      new Error("Cannot read properties of undefined (reading 'invoke')"),
+    );
+
+    expect(error.message).toBe("应用遇到了未知错误，请稍后重试");
+    expect(error.message).not.toContain("invoke");
+  });
+});
+
+describe("openContentUrl", () => {
+  it("通过官方 opener 插件打开合法平台内容链接", async () => {
+    mockedOpenUrl.mockResolvedValue();
+
+    await openContentUrl("https://www.bilibili.com/video/BV1Test");
+    await openContentUrl("https://www.zhihu.com/question/1/answer/2");
+
+    expect(mockedOpenUrl).toHaveBeenNthCalledWith(
+      1,
+      "https://www.bilibili.com/video/BV1Test",
+    );
+    expect(mockedOpenUrl).toHaveBeenNthCalledWith(
+      2,
+      "https://www.zhihu.com/question/1/answer/2",
+    );
+  });
+
+  it("拒绝非接入平台、伪造子域或非 HTTPS 链接", async () => {
+    await expect(openContentUrl("https://example.com/video/BV1Test")).rejects.toMatchObject({
+      code: "invalid_external_url",
+    });
+    await expect(openContentUrl("https://www.zhihu.com.evil.test/question/1")).rejects.toMatchObject({
+      code: "invalid_external_url",
+    });
+    await expect(openContentUrl("http://www.bilibili.com/video/BV1Test")).rejects.toMatchObject({
+      code: "invalid_external_url",
+    });
+    expect(mockedOpenUrl).not.toHaveBeenCalled();
+  });
+
+  it("把系统打开失败转换成可读错误", async () => {
+    mockedOpenUrl.mockRejectedValue(new Error("system failure"));
+
+    await expect(
+      openContentUrl("https://www.bilibili.com/video/BV1Test"),
+    ).rejects.toMatchObject({
+      code: "external_open_failed",
+      message: "无法使用系统浏览器打开内容",
+    });
+  });
+});
+
+describe("openRecallItem", () => {
+  it("系统接收打开请求后才记录本地打开事件", async () => {
+    mockedOpenUrl.mockResolvedValue();
+    mockedInvoke.mockResolvedValue(undefined);
+
+    await expect(
+      openRecallItem(
+        "entry-watch-later",
+        "https://www.bilibili.com/video/BV1Test",
+      ),
+    ).resolves.toEqual({ recorded: true });
+
+    expect(mockedOpenUrl.mock.invocationCallOrder[0]).toBeLessThan(
+      mockedInvoke.mock.invocationCallOrder[0],
+    );
+    expect(mockedInvoke).toHaveBeenCalledWith("record_item_open", {
+      itemId: "entry-watch-later",
+    });
+  });
+
+  it("系统打开失败时不记录打开事件", async () => {
+    mockedOpenUrl.mockRejectedValue(new Error("system failure"));
+
+    await expect(
+      openRecallItem(
+        "entry-watch-later",
+        "https://www.bilibili.com/video/BV1Test",
+      ),
+    ).rejects.toMatchObject({ code: "external_open_failed" });
+    expect(mockedInvoke).not.toHaveBeenCalled();
+  });
+
+  it("视频已打开但记录失败时返回可区分结果", async () => {
+    mockedOpenUrl.mockResolvedValue();
+    mockedInvoke.mockRejectedValue({
+      code: "storage_error",
+      message: "数据库操作失败",
+      operationId: "op-123",
+    });
+
+    await expect(
+      openRecallItem(
+        "entry-watch-later",
+        "https://www.bilibili.com/video/BV1Test",
+      ),
+    ).resolves.toEqual({ recorded: false });
+  });
+});
+
+describe("B 站登录与同步命令", () => {
+  it("使用固定命令名调用后端且不传递凭据", async () => {
+    mockedInvoke
+      .mockResolvedValueOnce({ connected: false, userId: null, displayName: null })
+      .mockResolvedValueOnce({ qrUrl: "https://account.bilibili.com/scan", expiresAt: "2026-07-22T10:03:00Z" })
+      .mockResolvedValueOnce({ state: "waiting_for_scan", auth: null })
+      .mockResolvedValueOnce({ importedCount: 12, sourceCount: 3, warningCount: 0, syncedAt: "2026-07-22T10:04:00Z" });
+
+    await getBilibiliAuthStatus();
+    await startBilibiliQrLogin();
+    await pollBilibiliQrLogin();
+    await syncBilibiliLibrary();
+
+    expect(mockedInvoke.mock.calls).toEqual([
+      ["get_bilibili_auth_status"],
+      ["start_bilibili_qr_login"],
+      ["poll_bilibili_qr_login"],
+      ["sync_bilibili_library"],
+    ]);
+  });
+
+  it("把同步错误转换成统一的安全错误", async () => {
+    mockedInvoke.mockRejectedValue({
+      code: "network_error",
+      message: "无法连接 B 站，请检查网络后重试",
+      operationId: "op-sync",
+    });
+
+    await expect(syncBilibiliLibrary()).rejects.toMatchObject({
+      code: "network_error",
+      operationId: "op-sync",
+    });
+  });
+});

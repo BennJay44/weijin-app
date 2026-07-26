@@ -1,0 +1,16 @@
+{
+  "name": "bili-recall",
+  "private": true,
+  "version": "0.1.0",
+  "workspaces": [
+    "apps/*"
+  ],
+  "scripts": {
+    "build": "npm run build --workspace @bili-recall/desktop",
+    "lint": "npm run lint --workspace @bili-recall/desktop",
+    "test": "npm run test --workspace @bili-recall/desktop",
+    "typecheck": "npm run typecheck --workspace @bili-recall/desktop",
+    "tauri": "npm run tauri --workspace @bili-recall/desktop --"
+  }
+}
+
