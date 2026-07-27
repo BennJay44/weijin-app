@@ -212,7 +212,10 @@ pub fn scan_and_scroll_script() -> &'static str {
       window.__biliRecallXhsStable =
         size === window.__biliRecallXhsLastSize ? (window.__biliRecallXhsStable || 0) + 1 : 0;
       window.__biliRecallXhsLastSize = size;
-      window.scrollTo({ top: document.documentElement.scrollHeight, behavior: 'smooth' });
+      const viewportStep = Math.max(Math.floor(window.innerHeight * 0.8), 480);
+      const maxTop = Math.max(document.documentElement.scrollHeight - window.innerHeight, 0);
+      const nextTop = Math.min(window.scrollY + viewportStep, maxTop);
+      window.scrollTo({ top: nextTop, behavior: 'auto' });
       return {
         size,
         stable: window.__biliRecallXhsStable,
@@ -285,5 +288,13 @@ mod tests {
             Utc::now(),
         );
         assert_eq!(result.items[0].external_id, "note2");
+    }
+
+    #[test]
+    fn collection_scan_uses_incremental_non_animated_scroll() {
+        let script = scan_and_scroll_script();
+        assert!(script.contains("window.scrollY + viewportStep"));
+        assert!(script.contains("behavior: 'auto'"));
+        assert!(!script.contains("behavior: 'smooth'"));
     }
 }

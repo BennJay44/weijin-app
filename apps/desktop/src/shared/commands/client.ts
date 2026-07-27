@@ -156,8 +156,14 @@ export function completeXiaohongshuLogin(): Promise<XiaohongshuAuthStatus> {
   return invokeSafely("complete_xiaohongshu_login");
 }
 
-export function syncXiaohongshuLibrary(): Promise<SyncSummaryView> {
-  return invokeSafely("sync_xiaohongshu_library");
+export async function syncXiaohongshuLibrary(
+  background = false,
+): Promise<SyncSummaryView> {
+  try {
+    return await invoke<SyncSummaryView>("sync_xiaohongshu_library", { background });
+  } catch (error) {
+    throw normalizeCommandError(error);
+  }
 }
 
 export function disconnectXiaohongshu(): Promise<void> {

@@ -23,6 +23,8 @@ const OLD_QUOTA: usize = 8;
 const RECENT_QUOTA: usize = 3;
 const EXPLORATION_QUOTA: usize = 1;
 const RECENT_WINDOW_DAYS: i64 = 30;
+const STRICT_EXPOSURE_COOLDOWN_DAYS: i64 = 5;
+const RELAXED_EXPOSURE_COOLDOWN_DAYS: i64 = 1;
 
 #[derive(Debug, Error)]
 pub enum ServiceError {
@@ -41,15 +43,34 @@ impl FeedService {
 
     pub async fn get_feed(&self) -> Result<FeedView, ServiceError> {
         let now = Utc::now();
-        let (eligible, seeds, signals) = tokio::try_join!(
-            self.repository.list_eligible(now),
+        let (strict_candidates, seeds, signals) = tokio::try_join!(
+            self.repository.list_eligible(
+                now,
+                Some(now - Duration::days(STRICT_EXPOSURE_COOLDOWN_DAYS)),
+            ),
             self.repository
                 .list_profile_seeds(now - Duration::days(RECENT_WINDOW_DAYS)),
             self.repository.list_interest_signals(),
         )?;
         let profile = RecommendationProfile::build(&seeds, &signals, now);
-        let selected = select_feed(eligible, &profile, now);
+        let mut selected = select_feed(strict_candidates, &profile, now);
         let limited_by_cooldown = selected.len() < FEED_LIMIT;
+
+        if selected.len() < FEED_LIMIT {
+            let relaxed_candidates = self
+                .repository
+                .list_eligible(
+                    now,
+                    Some(now - Duration::days(RELAXED_EXPOSURE_COOLDOWN_DAYS)),
+                )
+                .await?;
+            fill_feed(&mut selected, relaxed_candidates, &profile, now);
+        }
+        if selected.len() < FEED_LIMIT {
+            let fallback_candidates = self.repository.list_eligible(now, None).await?;
+            fill_feed(&mut selected, fallback_candidates, &profile, now);
+        }
+
         let views = selected
             .into_iter()
             .map(|item| to_view(item, &profile, now))
@@ -60,7 +81,9 @@ impl FeedService {
             limited_by_cooldown,
             items: views,
         };
-        self.repository.record_generation(&feed, now).await?;
+        if !feed.items.is_empty() {
+            self.repository.record_generation(&feed, now).await?;
+        }
         Ok(feed)
     }
 
@@ -250,6 +273,28 @@ fn select_feed(
     }
     selected.truncate(FEED_LIMIT);
     selected
+}
+
+fn fill_feed(
+    selected: &mut Vec<ScoredItem>,
+    candidates: Vec<LibraryItem>,
+    profile: &RecommendationProfile,
+    now: DateTime<Utc>,
+) {
+    if selected.len() >= FEED_LIMIT {
+        return;
+    }
+    let selected_ids: HashSet<_> = selected.iter().map(|item| item.item.id.as_str()).collect();
+    let candidates = candidates
+        .into_iter()
+        .filter(|item| !selected_ids.contains(item.id.as_str()))
+        .collect();
+    let remaining = FEED_LIMIT - selected.len();
+    selected.extend(
+        select_feed(candidates, profile, now)
+            .into_iter()
+            .take(remaining),
+    );
 }
 
 fn select_diverse(
@@ -488,7 +533,7 @@ mod tests {
 
     use super::*;
     use crate::{
-        domain::{ContentPlatform, ImportedContent, SourceSnapshot, SourceType},
+        domain::{ContentPlatform, ImportedContent, SourceSnapshot, SourceType, ViewingProgress},
         storage::{Database, SyncRepository},
     };
 
@@ -514,20 +559,56 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn second_generation_respects_five_day_exposure_cooldown() {
+    async fn exhausted_five_day_pool_falls_back_instead_of_returning_empty() {
         let database = Database::in_memory().await.expect("应创建测试数据库");
         database.seed_demo_data().await.expect("应导入演示数据");
         let service = FeedService::new(Arc::new(database.repository()));
 
         let first = service.get_feed().await.expect("第一批应生成");
         let second = service.get_feed().await.expect("第二批应生成");
-        let first_ids: HashSet<_> = first.items.iter().map(|item| &item.id).collect();
-        assert!(
-            second
-                .items
-                .iter()
-                .all(|item| !first_ids.contains(&item.id))
-        );
+        assert!(!first.items.is_empty());
+        assert_eq!(second.items.len(), first.items.len());
+        assert!(second.limited_by_cooldown);
+    }
+
+    #[tokio::test]
+    async fn cooldown_fallback_keeps_core_eligibility_filters() {
+        let database = Database::in_memory().await.expect("应创建测试数据库");
+        database.seed_demo_data().await.expect("应导入演示数据");
+        let repository = database.repository();
+        let service = FeedService::new(Arc::new(repository.clone()));
+        service.get_feed().await.expect("第一批应生成并记录曝光");
+
+        repository
+            .apply_feedback(
+                "entry-favourite",
+                FeedbackAction::Mastered,
+                None,
+                None,
+                Utc::now(),
+            )
+            .await
+            .expect("应模拟已掌握");
+        repository
+            .record_open("entry-watch-later", Utc::now())
+            .await
+            .expect("应模拟近期打开");
+        repository
+            .update_viewing_progress(
+                vec![ViewingProgress {
+                    bvid: "BV1RecallNEW4".to_owned(),
+                    progress_seconds: 646,
+                    progress_ratio: 0.95,
+                }],
+                Utc::now(),
+            )
+            .await
+            .expect("应模拟接近看完");
+
+        let fallback = service.get_feed().await.expect("冷却耗尽后仍应回退");
+        assert!(fallback.limited_by_cooldown);
+        assert_eq!(fallback.items.len(), 1);
+        assert_eq!(fallback.items[0].id, "entry-old-interest");
     }
 
     #[test]
@@ -598,14 +679,27 @@ mod tests {
 
         let service = FeedService::new(Arc::new(repository));
         let feed = service.get_feed().await.expect("应生成混合动态");
+        let next_feed = service
+            .get_feed()
+            .await
+            .expect("严格池仍足够时应生成下一批");
         let platforms: HashSet<_> = feed
             .items
             .iter()
             .map(|item| item.platform.as_db_value())
             .collect();
+        let first_ids: HashSet<_> = feed.items.iter().map(|item| &item.id).collect();
 
         assert_eq!(feed.items.len(), FEED_LIMIT);
         assert!(platforms.len() >= 2);
+        assert_eq!(next_feed.items.len(), FEED_LIMIT);
+        assert!(!next_feed.limited_by_cooldown);
+        assert!(
+            next_feed
+                .items
+                .iter()
+                .all(|item| !first_ids.contains(&item.id))
+        );
     }
 
     #[tokio::test]

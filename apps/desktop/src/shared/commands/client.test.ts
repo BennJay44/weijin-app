@@ -20,6 +20,7 @@ import {
   startBilibiliQrLogin,
   submitFeedback,
   syncBilibiliLibrary,
+  syncXiaohongshuLibrary,
   undoFeedback,
 } from "./client";
 
@@ -167,6 +168,22 @@ describe("推荐 V3 命令", () => {
     expect(mockedInvoke).toHaveBeenCalledWith("undo_feedback", {
       input: { eventId: "feedback-1" },
     });
+  });
+});
+
+describe("小红书同步命令", () => {
+  it("显式区分前台手动读取与后台自动同步", async () => {
+    mockedInvoke
+      .mockResolvedValueOnce({ importedCount: 73, sourceCount: 1, warningCount: 0 })
+      .mockResolvedValueOnce({ importedCount: 73, sourceCount: 1, warningCount: 0 });
+
+    await syncXiaohongshuLibrary();
+    await syncXiaohongshuLibrary(true);
+
+    expect(mockedInvoke.mock.calls).toEqual([
+      ["sync_xiaohongshu_library", { background: false }],
+      ["sync_xiaohongshu_library", { background: true }],
+    ]);
   });
 });
 

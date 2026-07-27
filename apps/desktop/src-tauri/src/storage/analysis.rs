@@ -365,7 +365,7 @@ mod tests {
             .expect("应读取候选");
         let candidate = candidates.first().expect("应有候选");
         let before = library_repository
-            .list_eligible(Utc::now())
+            .list_eligible(Utc::now(), Some(Utc::now() - chrono::Duration::days(5)))
             .await
             .expect("应读取原动态");
         let previous_summary = before
@@ -392,7 +392,7 @@ mod tests {
             .expect("应记录失败");
 
         let after = library_repository
-            .list_eligible(Utc::now())
+            .list_eligible(Utc::now(), Some(Utc::now() - chrono::Duration::days(5)))
             .await
             .expect("应读取失败后动态");
         assert!(

@@ -630,21 +630,35 @@ struct XiaohongshuScanState {
     expected: usize,
 }
 
-fn build_xiaohongshu_window(app: &AppHandle) -> Result<WebviewWindow, CommandError> {
+fn build_xiaohongshu_window(
+    app: &AppHandle,
+    background: bool,
+) -> Result<WebviewWindow, CommandError> {
     let home_url = "https://www.xiaohongshu.com/"
         .parse()
         .map_err(|_| CommandError::xiaohongshu_window("小红书地址无效"))?;
-    WebviewWindowBuilder::new(app, "xiaohongshu-login", WebviewUrl::External(home_url))
-        .title("连接小红书")
-        .inner_size(1080.0, 800.0)
-        .min_inner_size(760.0, 580.0)
-        .center()
-        .on_navigation(|url| {
-            url.scheme() == "https"
-                && url.host_str().is_some_and(|host| {
-                    host == "xiaohongshu.com" || host.ends_with(".xiaohongshu.com")
-                })
-        })
+    let builder =
+        WebviewWindowBuilder::new(app, "xiaohongshu-login", WebviewUrl::External(home_url))
+            .title("连接小红书")
+            .inner_size(1080.0, 800.0)
+            .min_inner_size(760.0, 580.0)
+            .visible(true)
+            .focused(!background)
+            .skip_taskbar(background)
+            .on_navigation(|url| {
+                url.scheme() == "https"
+                    && url.host_str().is_some_and(|host| {
+                        host == "xiaohongshu.com" || host.ends_with(".xiaohongshu.com")
+                    })
+            });
+    let builder = if background {
+        // WKWebView 会暂停隐藏窗口的懒加载。放在屏幕外并保持非聚焦，
+        // 既让官方页面正常渲染，也不会打断用户当前窗口。
+        builder.position(-10_000.0, -10_000.0)
+    } else {
+        builder.center()
+    };
+    builder
         .build()
         .map_err(|_| CommandError::xiaohongshu_window("无法创建小红书窗口"))
 }
@@ -691,7 +705,7 @@ pub fn start_xiaohongshu_login(app: AppHandle) -> Result<(), CommandError> {
             .map_err(|_| CommandError::xiaohongshu_window("无法显示小红书窗口"))?;
         return Ok(());
     }
-    build_xiaohongshu_window(&app)?;
+    build_xiaohongshu_window(&app, false)?;
     Ok(())
 }
 
@@ -739,6 +753,7 @@ pub fn complete_xiaohongshu_login(
 pub async fn sync_xiaohongshu_library(
     app: AppHandle,
     state: State<'_, AppState>,
+    background: bool,
 ) -> Result<SyncSummaryView, CommandError> {
     state
         .xiaohongshu
@@ -747,72 +762,79 @@ pub async fn sync_xiaohongshu_library(
     let (window, created) = if let Some(window) = app.get_webview_window("xiaohongshu-login") {
         (window, false)
     } else {
-        (build_xiaohongshu_window(&app)?, true)
+        (build_xiaohongshu_window(&app, background)?, true)
     };
-    window
-        .show()
-        .and_then(|_| window.set_focus())
-        .map_err(|_| CommandError::xiaohongshu_window("无法显示小红书窗口"))?;
+    if !background {
+        window
+            .show()
+            .and_then(|_| window.set_focus())
+            .map_err(|_| CommandError::xiaohongshu_window("无法显示小红书窗口"))?;
+    }
     if created {
         tokio::time::sleep(std::time::Duration::from_secs(3)).await;
     }
 
-    let navigation: String = eval_xiaohongshu(&window, navigate_to_profile_script()).await?;
-    match navigation.as_str() {
-        "navigating" => tokio::time::sleep(std::time::Duration::from_secs(3)).await,
-        "profile" => {}
-        _ => {
+    let result = async {
+        let navigation: String = eval_xiaohongshu(&window, navigate_to_profile_script()).await?;
+        match navigation.as_str() {
+            "navigating" => tokio::time::sleep(std::time::Duration::from_secs(3)).await,
+            "profile" => {}
+            _ => {
+                return Err(CommandError::xiaohongshu_window(
+                    "未找到“我的”入口，请确认小红书已登录后重试",
+                ));
+            }
+        }
+        let selection: String = eval_xiaohongshu(&window, select_collection_tab_script()).await?;
+        if selection != "selected" {
             return Err(CommandError::xiaohongshu_window(
-                "未找到“我的”入口，请确认小红书已登录后重试",
+                "未找到收藏页，请在小红书窗口打开“我的－收藏”后重试",
             ));
         }
-    }
-    let selection: String = eval_xiaohongshu(&window, select_collection_tab_script()).await?;
-    if selection != "selected" {
-        return Err(CommandError::xiaohongshu_window(
-            "未找到收藏页，请在小红书窗口打开“我的－收藏”后重试",
-        ));
-    }
-    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-    let expected: usize = eval_xiaohongshu(&window, begin_collection_scan_script()).await?;
-    let mut last_progress = XiaohongshuScanState {
-        size: 0,
-        stable: 0,
-        expected,
-    };
-    for _ in 0..70 {
-        let progress: XiaohongshuScanState =
-            eval_xiaohongshu(&window, scan_and_scroll_script()).await?;
-        let complete = progress.expected > 0 && progress.size >= progress.expected;
-        let unknown_count_finished =
-            progress.expected == 0 && progress.size > 0 && progress.stable >= 15;
-        last_progress = progress;
-        if complete || unknown_count_finished {
-            break;
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        let expected: usize = eval_xiaohongshu(&window, begin_collection_scan_script()).await?;
+        let mut last_progress = XiaohongshuScanState {
+            size: 0,
+            stable: 0,
+            expected,
+        };
+        for _ in 0..70 {
+            let progress: XiaohongshuScanState =
+                eval_xiaohongshu(&window, scan_and_scroll_script()).await?;
+            let complete = progress.expected > 0 && progress.size >= progress.expected;
+            let unknown_count_finished =
+                progress.expected == 0 && progress.size > 0 && progress.stable >= 15;
+            last_progress = progress;
+            if complete || unknown_count_finished {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(700)).await;
         }
-        tokio::time::sleep(std::time::Duration::from_millis(700)).await;
+        let notes: Vec<XhsDomNote> = eval_xiaohongshu(&window, collection_result_script()).await?;
+        if notes.is_empty() {
+            return Err(CommandError::xiaohongshu_window(
+                "没有从当前收藏页读取到笔记，请确认收藏页已显示内容后重试",
+            ));
+        }
+        if last_progress.expected > 0 && notes.len() < last_progress.expected {
+            return Err(CommandError::xiaohongshu_window(&format!(
+                "收藏页显示 {} 条，但本次只完整读取到 {} 条；已保留上次数据，请稍后重试",
+                last_progress.expected,
+                notes.len()
+            )));
+        }
+        let snapshot = normalize_dom_notes(notes, chrono::Utc::now());
+        state
+            .xiaohongshu
+            .sync_items(snapshot)
+            .await
+            .map_err(CommandError::from_xiaohongshu)
     }
-    let notes: Vec<XhsDomNote> = eval_xiaohongshu(&window, collection_result_script()).await?;
-    if notes.is_empty() {
-        return Err(CommandError::xiaohongshu_window(
-            "没有从当前收藏页读取到笔记，请确认收藏页已显示内容后重试",
-        ));
+    .await;
+    if result.is_ok() || (background && created) {
+        let _ = window.close();
     }
-    if last_progress.expected > 0 && notes.len() < last_progress.expected {
-        return Err(CommandError::xiaohongshu_window(&format!(
-            "收藏页显示 {} 条，但本次只完整读取到 {} 条；已保留上次数据，请稍后重试",
-            last_progress.expected,
-            notes.len()
-        )));
-    }
-    let result = normalize_dom_notes(notes, chrono::Utc::now());
-    let summary = state
-        .xiaohongshu
-        .sync_items(result)
-        .await
-        .map_err(CommandError::from_xiaohongshu)?;
-    let _ = window.close();
-    Ok(summary)
+    result
 }
 
 #[tauri::command]

@@ -30,7 +30,11 @@ pub enum StorageError {
 
 #[async_trait]
 pub trait LibraryRepository: Send + Sync {
-    async fn list_eligible(&self, now: DateTime<Utc>) -> Result<Vec<LibraryItem>, StorageError>;
+    async fn list_eligible(
+        &self,
+        now: DateTime<Utc>,
+        exposed_since: Option<DateTime<Utc>>,
+    ) -> Result<Vec<LibraryItem>, StorageError>;
     async fn list_profile_seeds(
         &self,
         since: DateTime<Utc>,
@@ -147,7 +151,12 @@ struct RecallDetailRow {
 
 #[async_trait]
 impl LibraryRepository for SqliteLibraryRepository {
-    async fn list_eligible(&self, now: DateTime<Utc>) -> Result<Vec<LibraryItem>, StorageError> {
+    async fn list_eligible(
+        &self,
+        now: DateTime<Utc>,
+        exposed_since: Option<DateTime<Utc>>,
+    ) -> Result<Vec<LibraryItem>, StorageError> {
+        let exposed_since = exposed_since.map(|value| value.to_rfc3339());
         let rows = sqlx::query_as::<_, LibraryRow>(
             r#"
             SELECT
@@ -180,11 +189,14 @@ impl LibraryRepository for SqliteLibraryRepository {
               AND v.availability = 'available'
               AND (le.deferred_until IS NULL OR le.deferred_until <= ?)
               AND (le.last_opened_at IS NULL OR le.last_opened_at <= ?)
-              AND NOT EXISTS (
-                  SELECT 1
-                  FROM recommendation_exposures recent_exposure
-                  WHERE recent_exposure.entry_id = le.id
-                    AND recent_exposure.shown_at > ?
+              AND (
+                  ? IS NULL
+                  OR NOT EXISTS (
+                      SELECT 1
+                      FROM recommendation_exposures recent_exposure
+                      WHERE recent_exposure.entry_id = le.id
+                        AND recent_exposure.shown_at > ?
+                  )
               )
             GROUP BY le.id, v.id, a.id
             ORDER BY le.last_saved_at DESC, le.id ASC
@@ -193,7 +205,8 @@ impl LibraryRepository for SqliteLibraryRepository {
         .bind(CURRENT_ANALYSIS_VERSION)
         .bind(now.to_rfc3339())
         .bind((now - chrono::Duration::days(20)).to_rfc3339())
-        .bind((now - chrono::Duration::days(5)).to_rfc3339())
+        .bind(&exposed_since)
+        .bind(&exposed_since)
         .fetch_all(&self.pool)
         .await?;
 
@@ -922,7 +935,7 @@ mod tests {
             .expect("终止反馈应保存");
 
         let eligible = repository
-            .list_eligible(Utc::now())
+            .list_eligible(Utc::now(), Some(Utc::now() - chrono::Duration::days(5)))
             .await
             .expect("应读取候选内容");
         assert!(!eligible.iter().any(|item| item.id == "entry-favourite"));
@@ -948,7 +961,7 @@ mod tests {
         assert!(detail.overview.is_none());
 
         let feed = repository
-            .list_eligible(Utc::now())
+            .list_eligible(Utc::now(), Some(Utc::now() - chrono::Duration::days(5)))
             .await
             .expect("应读取推荐流");
         let item = feed
@@ -977,11 +990,14 @@ mod tests {
             .expect("延期反馈应保存");
 
         let before = repository
-            .list_eligible(now)
+            .list_eligible(now, Some(now - chrono::Duration::days(5)))
             .await
             .expect("应读取延期前候选");
         let after = repository
-            .list_eligible(now + chrono::Duration::days(4))
+            .list_eligible(
+                now + chrono::Duration::days(4),
+                Some(now - chrono::Duration::days(1)),
+            )
             .await
             .expect("应读取延期后候选");
 
@@ -1250,7 +1266,10 @@ mod tests {
         database.seed_demo_data().await.expect("应导入演示数据");
         let repository = database.repository();
         let now = Utc::now();
-        let eligible = repository.list_eligible(now).await.expect("应读取候选");
+        let eligible = repository
+            .list_eligible(now, Some(now - chrono::Duration::days(5)))
+            .await
+            .expect("应读取候选");
         let item = eligible.first().expect("应有候选");
         let feed = FeedView {
             generation_id: Uuid::new_v4().to_string(),
@@ -1291,7 +1310,10 @@ mod tests {
                 .expect("应读取曝光打开时间");
         assert!(opened_at.is_some());
         let after_five_days = repository
-            .list_eligible(now + chrono::Duration::days(6))
+            .list_eligible(
+                now + chrono::Duration::days(6),
+                Some(now + chrono::Duration::days(1)),
+            )
             .await
             .expect("应读取五天后候选");
         assert!(
@@ -1300,7 +1322,10 @@ mod tests {
                 .any(|candidate| candidate.id == item.id)
         );
         let after_twenty_days = repository
-            .list_eligible(now + chrono::Duration::days(21))
+            .list_eligible(
+                now + chrono::Duration::days(21),
+                Some(now + chrono::Duration::days(16)),
+            )
             .await
             .expect("应读取二十天后候选");
         assert!(

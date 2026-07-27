@@ -4,6 +4,11 @@ import { BrandMark } from "./features/branding/BrandMark";
 import { RecallCard } from "./features/feed/RecallCard";
 import { RecallDetailPanel } from "./features/feed/RecallDetailPanel";
 import {
+  AUTO_SYNC_INTERVAL_MS,
+  isAutoSyncDue,
+  syncConnectedSources,
+} from "./features/sync/autoSync";
+import {
   analyzeLibraryBatch,
   analyzeRecallItem,
   completeDouyinLogin,
@@ -160,8 +165,13 @@ export function App() {
     message: string;
   } | null>(null);
   const autoAnalysisAttempted = useRef(new Set<string>());
+  const autoSyncInFlight = useRef(false);
+  const initialized = useRef(false);
+  const itemsRef = useRef<RecallItemView[]>([]);
+  const lastAutoSyncAt = useRef<number | null>(null);
   const latestSelectedId = useRef<string | null>(null);
 
+  itemsRef.current = items;
   latestSelectedId.current = selectedId;
 
   const selectedItem = useMemo(
@@ -223,7 +233,7 @@ export function App() {
     );
   }, []);
 
-  const loadFeed = useCallback(async () => {
+  const loadFeed = useCallback(async (): Promise<number | null> => {
     setIsLoading(true);
     setErrorMessage(null);
     try {
@@ -241,8 +251,10 @@ export function App() {
       } catch (error) {
         setErrorMessage(error instanceof Error ? error.message : "后台整理队列初始化失败");
       }
+      return feed.items.length;
     } catch (error) {
       setErrorMessage(error instanceof Error ? error.message : "动态加载失败");
+      return null;
     } finally {
       setIsLoading(false);
     }
@@ -319,67 +331,135 @@ export function App() {
     }
   }, []);
 
-  const syncXiaohongshu = useCallback(async () => {
+  const syncXiaohongshu = useCallback(async (background = false) => {
     setIsXiaohongshuSyncing(true);
-    setSyncMessage("正在打开“我的－收藏”并低速读取小红书笔记…");
+    setSyncMessage(
+      background
+        ? "正在低速读取小红书收藏…"
+        : "正在打开“我的－收藏”并低速读取小红书笔记…",
+    );
     setErrorMessage(null);
     try {
-      const summary = await syncXiaohongshuLibrary();
+      const summary = await syncXiaohongshuLibrary(background);
       const warning = summary.warningCount > 0 ? `，${summary.warningCount} 条内容已跳过` : "";
       setSyncMessage(`小红书已同步 ${summary.importedCount} 条收藏笔记${warning}`);
     } catch (error) {
-      setSyncMessage(null);
-      setErrorMessage(error instanceof Error ? error.message : "小红书同步失败，请稍后重试");
+      if (background) {
+        setSyncMessage("小红书本次未完整读完，已保留上次收藏");
+      } else {
+        setSyncMessage(null);
+        setErrorMessage(error instanceof Error ? error.message : "小红书同步失败，请稍后重试");
+      }
     } finally {
       setIsXiaohongshuSyncing(false);
     }
   }, []);
 
+  const runAutoSync = useCallback(async (
+    connected: {
+      bilibili: boolean;
+      zhihu: boolean;
+      douyin: boolean;
+      xiaohongshu: boolean;
+    },
+    refreshFeedWhenEmpty: boolean,
+    force = false,
+  ) => {
+    const now = Date.now();
+    if (
+      autoSyncInFlight.current ||
+      (!force && !isAutoSyncDue(lastAutoSyncAt.current, now))
+    ) {
+      return;
+    }
+    if (!Object.values(connected).some(Boolean)) return;
+
+    autoSyncInFlight.current = true;
+    try {
+      await syncConnectedSources([
+        { connected: connected.bilibili, sync: syncLibrary },
+        { connected: connected.zhihu, sync: syncZhihu },
+        { connected: connected.douyin, sync: syncDouyin },
+        {
+          connected: connected.xiaohongshu,
+          sync: () => syncXiaohongshu(true),
+        },
+      ]);
+      if (refreshFeedWhenEmpty) {
+        await loadFeed();
+      }
+    } finally {
+      lastAutoSyncAt.current = Date.now();
+      autoSyncInFlight.current = false;
+    }
+  }, [loadFeed, syncDouyin, syncLibrary, syncXiaohongshu, syncZhihu]);
+
   useEffect(() => {
+    if (initialized.current) return;
+    initialized.current = true;
     let active = true;
     const initialize = async () => {
-      await loadFeed();
-      try {
-        const settings = await getAiSettings();
-        if (active) setAiSettings(settings);
-      } catch {
-        if (active) setAiSettings(null);
-      }
-      try {
-        const status = await getBilibiliAuthStatus();
-        if (!active) return;
-        setAuth(status);
-        if (status.connected) void syncLibrary();
-      } catch {
-        if (active) setAuth({ connected: false, userId: null, displayName: null });
-      }
-      try {
-        const status = await getZhihuAuthStatus();
-        if (!active) return;
-        setZhihuAuth(status);
-        if (status.connected) void syncZhihu();
-      } catch {
-        if (active) setZhihuAuth({ connected: false, userId: null, displayName: null });
-      }
-      try {
-        const status = await getDouyinAuthStatus();
-        if (!active) return;
-        setDouyinAuth(status);
-        if (status.connected) void syncDouyin();
-      } catch {
-        if (active) setDouyinAuth({ connected: false, userId: null, displayName: null });
-      }
-      try {
-        const status = await getXiaohongshuAuthStatus();
-        if (!active) return;
-        setXiaohongshuAuth(status);
-      } catch {
-        if (active) setXiaohongshuAuth({ connected: false, userId: null, displayName: null });
-      }
+      const initialItemCount = await loadFeed();
+      const disconnected = { connected: false, userId: null, displayName: null };
+      const [settings, bilibili, zhihu, douyin, xiaohongshu] = await Promise.all([
+        getAiSettings().catch(() => null),
+        getBilibiliAuthStatus().catch(() => disconnected),
+        getZhihuAuthStatus().catch(() => disconnected),
+        getDouyinAuthStatus().catch(() => disconnected),
+        getXiaohongshuAuthStatus().catch(() => disconnected),
+      ]);
+      if (!active) return;
+      setAiSettings(settings);
+      setAuth(bilibili);
+      setZhihuAuth(zhihu);
+      setDouyinAuth(douyin);
+      setXiaohongshuAuth(xiaohongshu);
+      await runAutoSync(
+        {
+          bilibili: bilibili.connected,
+          zhihu: zhihu.connected,
+          douyin: douyin.connected,
+          xiaohongshu: xiaohongshu.connected,
+        },
+        initialItemCount === 0,
+        true,
+      );
     };
     void initialize();
     return () => { active = false; };
-  }, [loadFeed, syncDouyin, syncLibrary, syncZhihu]);
+  }, [loadFeed, runAutoSync]);
+
+  const anySourceConnected =
+    Boolean(auth?.connected) ||
+    Boolean(zhihuAuth?.connected) ||
+    Boolean(douyinAuth?.connected) ||
+    Boolean(xiaohongshuAuth?.connected);
+
+  useEffect(() => {
+    if (!anySourceConnected) return;
+    const connected = {
+      bilibili: Boolean(auth?.connected),
+      zhihu: Boolean(zhihuAuth?.connected),
+      douyin: Boolean(douyinAuth?.connected),
+      xiaohongshu: Boolean(xiaohongshuAuth?.connected),
+    };
+    const syncIfDue = () => {
+      void runAutoSync(connected, itemsRef.current.length === 0);
+    };
+    const timer = window.setInterval(syncIfDue, AUTO_SYNC_INTERVAL_MS);
+    window.addEventListener("focus", syncIfDue);
+    return () => {
+      window.clearInterval(timer);
+      window.removeEventListener("focus", syncIfDue);
+    };
+  }, [
+    anySourceConnected,
+    auth?.connected,
+    douyinAuth?.connected,
+    runAutoSync,
+    xiaohongshuAuth?.connected,
+    zhihuAuth?.connected,
+  ]);
 
   useEffect(() => {
     if (!selectedId) {
@@ -464,6 +544,7 @@ export function App() {
           setAuth(result.auth);
           setSyncMessage(`已连接 ${result.auth.displayName ?? "B 站账号"}，开始首次同步…`);
           await syncLibrary();
+          lastAutoSyncAt.current = Date.now();
           if (!cancelled) setQrLogin(null);
           return;
         }
@@ -515,6 +596,7 @@ export function App() {
       setZhihuAuth(status);
       setSyncMessage(`已连接 ${status.displayName ?? "知乎账号"}，开始首次同步…`);
       await syncZhihu();
+      lastAutoSyncAt.current = Date.now();
     } catch (error) {
       setErrorMessage(error instanceof Error ? error.message : "尚未检测到有效的知乎登录");
     } finally {
@@ -554,6 +636,7 @@ export function App() {
       setDouyinAuth(status);
       setSyncMessage("已连接抖音账号，开始首次同步…");
       await syncDouyin();
+      lastAutoSyncAt.current = Date.now();
     } catch (error) {
       setErrorMessage(error instanceof Error ? error.message : "尚未检测到有效的抖音登录");
     } finally {
@@ -593,6 +676,7 @@ export function App() {
       setXiaohongshuAuth(status);
       setSyncMessage("已连接小红书账号，开始首次同步…");
       await syncXiaohongshu();
+      lastAutoSyncAt.current = Date.now();
     } catch (error) {
       setErrorMessage(error instanceof Error ? error.message : "尚未检测到有效的小红书登录");
     } finally {
@@ -774,10 +858,10 @@ export function App() {
             </div>
             <div className="feed-list">
               {isLoading && items.length === 0 ? <p className="empty-state">正在拾回一批内容…</p> : null}
-              {!isLoading && items.length === 0 ? <div className="empty-state"><h2>暂时没有未尽的内容</h2><p>{auth?.connected ? "稍后换一批，或到设置中同步收藏。" : "先到设置中连接一个内容来源。"}</p></div> : null}
+              {!isLoading && items.length === 0 ? <div className="empty-state"><h2>暂时没有可拾回的内容</h2><p>{anySourceConnected ? "正在自动同步已连接的收藏；完成后会再为你找一批。" : "先到设置中连接一个内容来源。"}</p></div> : null}
               {items.map((item) => <RecallCard isSelected={item.id === selectedId} item={item} key={item.id} onSelect={setSelectedId} />)}
               {!isLoading && limitedByCooldown ? (
-                <p className="cooldown-note">这一批少一些：未操作内容 5 天、打开过的内容 20 天内不会重复。</p>
+                <p className="cooldown-note">优先遵守 5 天未操作、20 天已打开冷却；候选不足时会从较久未出现的内容中温和补足。</p>
               ) : null}
             </div>
           </aside>
@@ -805,7 +889,7 @@ export function App() {
 
             <section className="settings-section" aria-labelledby="sources-title">
               <div className="settings-section-heading">
-                <div><h2 id="sources-title">内容来源</h2><p>把散落的收藏带回未尽。</p></div>
+                <div><h2 id="sources-title">内容来源</h2><p>登录有效时，打开应用并每 6 小时低速自动同步。</p></div>
               </div>
               <div className="source-grid">
                 <SourceCard
