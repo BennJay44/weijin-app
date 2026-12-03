@@ -83,14 +83,19 @@ impl ZhihuService {
         let mut imported_count = 0;
         let mut source_count = 0;
         let mut warning_count = 0;
+        let mut warning_code = None;
         for folder in folders {
             match self.gateway.collection_items(&session, &folder.id).await {
                 Ok(result) => {
                     imported_count += result.items.len();
                     warning_count += result.skipped_count;
+                    if result.skipped_count > 0 {
+                        warning_code.get_or_insert("incomplete_snapshot");
+                    }
                     source_count += 1;
                     self.repository
                         .reconcile_source_snapshot(SourceSnapshot {
+                            is_complete: result.skipped_count == 0,
                             platform: ContentPlatform::Zhihu,
                             source_type: SourceType::Favourite,
                             remote_source_id: folder.id,
@@ -100,10 +105,19 @@ impl ZhihuService {
                         })
                         .await?;
                 }
-                Err(ZhihuGatewayError::Unauthorized) => {
-                    return Err(ZhihuGatewayError::Unauthorized.into());
+                Err(error) => {
+                    let code = zhihu_sync_issue(&error);
+                    if matches!(code, "not_authenticated" | "rate_limited") {
+                        if source_count == 0 {
+                            return Err(error.into());
+                        }
+                        warning_count += 1;
+                        warning_code = Some(code);
+                        break;
+                    }
+                    warning_code.get_or_insert(code);
+                    warning_count += 1;
                 }
-                Err(_) => warning_count += 1,
             }
         }
 
@@ -114,6 +128,7 @@ impl ZhihuService {
             imported_count,
             source_count,
             warning_count,
+            warning_code,
             synced_at: observed_at,
         })
     }
@@ -137,4 +152,14 @@ fn has_zhihu_login_cookie(cookie_header: &str) -> bool {
         let name = pair.trim().split('=').next().unwrap_or_default();
         matches!(name, "z_c0" | "SESSIONID")
     })
+}
+
+fn zhihu_sync_issue(error: &ZhihuGatewayError) -> &'static str {
+    match error {
+        ZhihuGatewayError::Unauthorized => "not_authenticated",
+        ZhihuGatewayError::RateLimited => "rate_limited",
+        ZhihuGatewayError::InvalidResponse => "incomplete_snapshot",
+        ZhihuGatewayError::Transport(_) => "network_error",
+        _ => "zhihu_error",
+    }
 }

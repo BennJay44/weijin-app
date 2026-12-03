@@ -115,7 +115,19 @@ export type SyncSummaryView = {
   importedCount: number;
   sourceCount: number;
   warningCount: number;
+  warningCode: string | null;
   syncedAt: string;
+};
+
+export type SyncStatusView = {
+  platform: ContentPlatform;
+  status: "running" | "succeeded" | "partial" | "failed" | "interrupted";
+  importedCount: number;
+  sourceCount: number;
+  warningCount: number;
+  errorCode: string | null;
+  finishedAt: string | null;
+  lastSuccessAt: string | null;
 };
 
 export type AiSettingsView = {

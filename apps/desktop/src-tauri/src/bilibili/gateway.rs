@@ -13,6 +13,7 @@ use super::BilibiliCredential;
 
 const USER_AGENT: &str =
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 BiliRecall/0.1";
+const FAVOURITE_MAX_PAGES: i64 = 100;
 const REQUEST_INTERVAL: Duration = Duration::from_millis(350);
 const MAX_ATTEMPTS: usize = 3;
 
@@ -26,6 +27,8 @@ pub enum GatewayError {
     Api(i64),
     #[error("B 站返回的数据格式不完整")]
     InvalidResponse,
+    #[error("未在页数上限内完整读取 B 站收藏夹")]
+    IncompleteSnapshot,
     #[error("B 站登录状态已失效")]
     Unauthorized,
 }
@@ -157,10 +160,11 @@ impl HttpBilibiliGateway {
             }
 
             match request.send().await {
+                Ok(response) if response.status() == StatusCode::TOO_MANY_REQUESTS => {
+                    return Err(GatewayError::Http(429));
+                }
                 Ok(response)
-                    if response.status().is_success()
-                        || response.status().is_client_error()
-                            && response.status() != StatusCode::TOO_MANY_REQUESTS =>
+                    if response.status().is_success() || response.status().is_client_error() =>
                 {
                     return Ok(response);
                 }
@@ -181,6 +185,10 @@ impl HttpBilibiliGateway {
     async fn checked_json<T: for<'de> Deserialize<'de>>(
         response: Response,
     ) -> Result<T, GatewayError> {
+        let status = response.status();
+        if !status.is_success() {
+            return Err(GatewayError::Http(status.as_u16()));
+        }
         let envelope: ApiEnvelope<T> = response.json().await?;
         if envelope.code == -101 {
             return Err(GatewayError::Unauthorized);
@@ -284,6 +292,13 @@ impl BilibiliGateway for HttpBilibiliGateway {
             )
             .await?;
         let data: WatchLaterData = Self::checked_json(response).await?;
+        if data
+            .list
+            .iter()
+            .any(|item| item.bvid.trim().is_empty() || item.title.trim().is_empty())
+        {
+            return Err(GatewayError::InvalidResponse);
+        }
         Ok(parse_watch_later(data, Utc::now()))
     }
 
@@ -335,14 +350,13 @@ impl BilibiliGateway for HttpBilibiliGateway {
                 )
                 .await?;
             let data: FavouriteItemsData = Self::checked_json(response).await?;
-            let has_more = data.has_more;
+            let has_more = favourite_page_continues(&data, page)?;
             imported.extend(parse_favourite_items(data, Utc::now()));
-            if !has_more || page >= 100 {
-                break;
+            if !has_more {
+                return Ok(imported);
             }
             page += 1;
         }
-        Ok(imported)
     }
 
     async fn viewing_history(
@@ -596,7 +610,6 @@ struct ConclusionSubtitlePart {
 
 #[derive(Deserialize)]
 struct WatchLaterData {
-    #[serde(default)]
     list: Vec<WatchLaterItem>,
 }
 
@@ -639,10 +652,30 @@ struct FavouriteFolderData {
 
 #[derive(Deserialize)]
 struct FavouriteItemsData {
-    #[serde(default)]
+    #[serde(deserialize_with = "Deserialize::deserialize")]
     medias: Option<Vec<FavouriteItem>>,
-    #[serde(default)]
     has_more: bool,
+}
+
+fn favourite_page_continues(data: &FavouriteItemsData, page: i64) -> Result<bool, GatewayError> {
+    if data
+        .medias
+        .iter()
+        .flatten()
+        .any(|item| item.attr == 0 && (item.bvid.trim().is_empty() || item.title.trim().is_empty()))
+    {
+        return Err(GatewayError::InvalidResponse);
+    }
+    if !data.has_more {
+        return Ok(false);
+    }
+    if page >= FAVOURITE_MAX_PAGES {
+        return Err(GatewayError::IncompleteSnapshot);
+    }
+    if data.medias.as_ref().is_none_or(Vec::is_empty) {
+        return Err(GatewayError::InvalidResponse);
+    }
+    Ok(true)
 }
 
 #[derive(Deserialize)]
@@ -1015,6 +1048,31 @@ mod tests {
         assert_eq!(items[0].external_id, "BV1Watch");
         assert_eq!(items[0].progress_seconds, 100);
         assert_eq!(items[0].progress_ratio, 1.0);
+    }
+
+    #[test]
+    fn favourite_pagination_only_accepts_a_confirmed_last_page_at_the_cap() {
+        let last: FavouriteItemsData =
+            serde_json::from_str(r#"{"medias":null,"has_more":false}"#).unwrap();
+        assert!(!favourite_page_continues(&last, FAVOURITE_MAX_PAGES).unwrap());
+        let truncated: FavouriteItemsData = serde_json::from_str(
+            r#"{"medias":[{"bvid":"BV1Fav","title":"收藏"}],"has_more":true}"#,
+        )
+        .unwrap();
+        assert!(favourite_page_continues(&truncated, FAVOURITE_MAX_PAGES - 1).unwrap());
+        assert!(matches!(
+            favourite_page_continues(&truncated, FAVOURITE_MAX_PAGES),
+            Err(GatewayError::IncompleteSnapshot)
+        ));
+        let malformed: FavouriteItemsData =
+            serde_json::from_str(r#"{"medias":[{}],"has_more":false}"#).unwrap();
+        assert!(matches!(
+            favourite_page_continues(&malformed, 1),
+            Err(GatewayError::InvalidResponse)
+        ));
+        assert!(serde_json::from_str::<FavouriteItemsData>(r#"{"medias":[]}"#).is_err());
+        assert!(serde_json::from_str::<FavouriteItemsData>(r#"{"has_more":false}"#).is_err());
+        assert!(serde_json::from_str::<WatchLaterData>(r#"{}"#).is_err());
     }
 
     #[test]

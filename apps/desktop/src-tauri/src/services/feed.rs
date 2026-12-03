@@ -666,6 +666,7 @@ mod tests {
                 .collect();
             repository
                 .reconcile_source_snapshot(SourceSnapshot {
+                    is_complete: true,
                     platform,
                     source_type: SourceType::Favourite,
                     remote_source_id: format!("{prefix}-folder"),
@@ -729,6 +730,7 @@ mod tests {
             .collect();
         repository
             .reconcile_source_snapshot(SourceSnapshot {
+                is_complete: true,
                 platform: ContentPlatform::Bilibili,
                 source_type: SourceType::Favourite,
                 remote_source_id: "mix-folder".to_owned(),

@@ -77,6 +77,7 @@ impl DouyinService {
         let imported_count = result.items.len();
         self.repository
             .reconcile_source_snapshot(SourceSnapshot {
+                is_complete: result.skipped_count == 0,
                 platform: ContentPlatform::Douyin,
                 source_type: SourceType::Favourite,
                 remote_source_id: "collection".to_owned(),
@@ -92,6 +93,7 @@ impl DouyinService {
             imported_count,
             source_count: 1,
             warning_count: result.skipped_count,
+            warning_code: (result.skipped_count > 0).then_some("incomplete_snapshot"),
             synced_at: observed_at,
         })
     }

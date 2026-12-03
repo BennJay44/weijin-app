@@ -64,6 +64,8 @@ pub struct ImportedContent {
 
 #[derive(Debug, Clone)]
 pub struct SourceSnapshot {
+    /// Only a verified full snapshot can mark missing memberships unobserved.
+    pub is_complete: bool,
     pub platform: ContentPlatform,
     pub source_type: SourceType,
     pub remote_source_id: String,

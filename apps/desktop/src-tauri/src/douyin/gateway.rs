@@ -63,13 +63,10 @@ impl HttpDouyinGateway {
 
 #[derive(Deserialize)]
 struct CollectionPageDto {
-    #[serde(default)]
     aweme_list: Vec<AwemeDto>,
     #[serde(default)]
     cursor: Value,
-    #[serde(default)]
     has_more: Value,
-    #[serde(default)]
     status_code: i64,
 }
 
@@ -123,6 +120,7 @@ impl DouyinGateway for HttpDouyinGateway {
         session: &WebSession,
     ) -> Result<DouyinItems, DouyinGatewayError> {
         let mut cursor = "0".to_owned();
+        let mut seen_cursors = std::collections::HashSet::from([cursor.clone()]);
         let mut items = Vec::new();
         let mut skipped_count = 0;
         let observed_at = Utc::now();
@@ -159,13 +157,16 @@ impl DouyinGateway for HttpDouyinGateway {
                     None => skipped_count += 1,
                 }
             }
-            if !value_is_true(&page.has_more) {
+            if !pagination_has_more(&page.has_more)? {
                 return Ok(DouyinItems {
                     items,
                     skipped_count,
                 });
             }
             cursor = scalar_id(&page.cursor).ok_or(DouyinGatewayError::InvalidResponse)?;
+            if !seen_cursors.insert(cursor.clone()) {
+                return Err(DouyinGatewayError::InvalidResponse);
+            }
         }
         Err(DouyinGatewayError::InvalidResponse)
     }
@@ -223,11 +224,13 @@ fn scalar_id(value: &Value) -> Option<String> {
     }
 }
 
-fn value_is_true(value: &Value) -> bool {
-    value.as_bool().unwrap_or_else(|| {
-        value.as_i64().is_some_and(|value| value != 0)
-            || value.as_str().is_some_and(|value| value == "1")
-    })
+fn pagination_has_more(value: &Value) -> Result<bool, DouyinGatewayError> {
+    match (value.as_bool(), value.as_i64(), value.as_str()) {
+        (Some(value), _, _) => Ok(value),
+        (_, Some(0), _) | (_, _, Some("0")) => Ok(false),
+        (_, Some(1), _) | (_, _, Some("1")) => Ok(true),
+        _ => Err(DouyinGatewayError::InvalidResponse),
+    }
 }
 
 #[cfg(test)]
@@ -260,7 +263,8 @@ mod tests {
         let no_video: AwemeDto =
             serde_json::from_str(r#"{"aweme_id":"1","desc":"图文"}"#).expect("夹具应解析");
         assert!(normalize_aweme(no_video, Utc::now()).is_none());
-        assert!(value_is_true(&serde_json::json!(1)));
-        assert!(!value_is_true(&serde_json::json!(0)));
+        assert!(pagination_has_more(&serde_json::json!(1)).unwrap());
+        assert!(!pagination_has_more(&serde_json::json!(0)).unwrap());
+        assert!(pagination_has_more(&Value::Null).is_err());
     }
 }

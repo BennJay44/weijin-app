@@ -1,6 +1,7 @@
 mod analysis;
 mod jobs;
 mod repository;
+mod sync_history;
 
 use std::path::Path;
 
@@ -15,6 +16,8 @@ pub use jobs::{
     SqliteAnalysisJobRepository,
 };
 pub use repository::{LibraryRepository, SqliteLibraryRepository, StorageError, SyncRepository};
+
+pub(crate) use sync_history::{SyncCounts, SyncHistory, SyncStatusView};
 
 static MIGRATOR: Migrator = sqlx::migrate!("./migrations");
 
@@ -46,6 +49,10 @@ impl Database {
             .await?;
         MIGRATOR.run(&pool).await?;
         Ok(Self { pool })
+    }
+
+    pub(crate) fn sync_history(&self) -> SyncHistory {
+        SyncHistory::new(self.pool.clone())
     }
 
     pub fn repository(&self) -> SqliteLibraryRepository {

@@ -15,6 +15,7 @@ import type {
   QrPollView,
   RecallDetailView,
   SaveCloudAiSettingsInput,
+  SyncStatusView,
   SyncSummaryView,
   UndoFeedbackInput,
   XiaohongshuAuthStatus,
@@ -82,6 +83,10 @@ async function invokeSafely<T>(command: string): Promise<T> {
   } catch (error) {
     throw normalizeCommandError(error);
   }
+}
+
+export function getSyncStatuses(): Promise<SyncStatusView[]> {
+  return invokeSafely("get_sync_statuses");
 }
 
 export function getBilibiliAuthStatus(): Promise<BilibiliAuthStatus> {

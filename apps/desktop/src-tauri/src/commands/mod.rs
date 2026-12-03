@@ -1,3 +1,5 @@
+mod sync;
+
 use std::{collections::BTreeMap, sync::Arc};
 
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -5,7 +7,10 @@ use tauri::{AppHandle, Manager, State, WebviewUrl, WebviewWindow, WebviewWindowB
 use uuid::Uuid;
 
 use crate::{
-    domain::{FeedView, FeedbackAction, FeedbackView, NegativeFeedbackReason, RecallDetailView},
+    domain::{
+        ContentPlatform, FeedView, FeedbackAction, FeedbackView, NegativeFeedbackReason,
+        RecallDetailView,
+    },
     services::{
         AiSettingsView, AnalysisBatchView, AnalysisCardUpdateView, AnalysisQueueStatusView,
         AnalysisService, AnalysisServiceError, AuthStatusView, BilibiliService,
@@ -13,6 +18,7 @@ use crate::{
         QrPollView, SaveCloudAiSettings, ServiceError, SyncSummaryView, XiaohongshuService,
         XiaohongshuServiceError, ZhihuService, ZhihuServiceError,
     },
+    storage::{SyncHistory, SyncStatusView},
     xiaohongshu::{
         XhsDomNote, begin_collection_scan_script, collection_result_script,
         navigate_to_profile_script, normalize_dom_notes, scan_and_scroll_script,
@@ -27,6 +33,7 @@ pub struct AppState {
     douyin: Arc<DouyinService>,
     xiaohongshu: Arc<XiaohongshuService>,
     analysis: Arc<AnalysisService>,
+    sync: sync::SyncCoordinator,
 }
 
 impl AppState {
@@ -37,6 +44,7 @@ impl AppState {
         douyin: Arc<DouyinService>,
         xiaohongshu: Arc<XiaohongshuService>,
         analysis: Arc<AnalysisService>,
+        sync_history: SyncHistory,
     ) -> Self {
         Self {
             feed,
@@ -45,6 +53,7 @@ impl AppState {
             douyin,
             xiaohongshu,
             analysis,
+            sync: sync::SyncCoordinator::new(sync_history),
         }
     }
 }
@@ -74,6 +83,15 @@ pub struct CommandError {
 }
 
 impl CommandError {
+    fn sync_error(code: &str, message: &str) -> Self {
+        Self {
+            code: code.to_owned(),
+            message: message.to_owned(),
+            details: None,
+            operation_id: Uuid::new_v4().to_string(),
+        }
+    }
+
     fn from_service(error: ServiceError) -> Self {
         let code = match &error {
             ServiceError::Storage(crate::storage::StorageError::NotFound) => "not_found",
@@ -95,10 +113,23 @@ impl CommandError {
         use crate::bilibili::{CredentialError, GatewayError};
 
         let (code, message) = match error {
-            BilibiliServiceError::Gateway(GatewayError::Unauthorized)
+            BilibiliServiceError::Gateway(GatewayError::Unauthorized | GatewayError::Http(401))
             | BilibiliServiceError::NotAuthenticated => {
                 ("not_authenticated", "B 站登录已失效，请重新连接".to_owned())
             }
+            BilibiliServiceError::Gateway(GatewayError::Http(429)) => {
+                ("rate_limited", "B 站请求过于频繁，请稍后重试".to_owned())
+            }
+            BilibiliServiceError::Gateway(
+                GatewayError::IncompleteSnapshot | GatewayError::InvalidResponse,
+            ) => (
+                "incomplete_snapshot",
+                "B 站数据未完整读取，已保留上次收藏".to_owned(),
+            ),
+            BilibiliServiceError::Gateway(GatewayError::Transport(error)) if error.is_decode() => (
+                "incomplete_snapshot",
+                "B 站响应结构异常，已保留上次收藏".to_owned(),
+            ),
             BilibiliServiceError::Gateway(GatewayError::Transport(_)) => (
                 "network_error",
                 "无法连接 B 站，请检查网络后重试".to_owned(),
@@ -202,6 +233,10 @@ impl CommandError {
             ZhihuServiceError::Gateway(ZhihuGatewayError::RateLimited) => {
                 ("rate_limited", "知乎请求过于频繁，请稍后重试".to_owned())
             }
+            ZhihuServiceError::Gateway(ZhihuGatewayError::InvalidResponse) => (
+                "incomplete_snapshot",
+                "知乎数据未完整读取，已保留上次收藏".to_owned(),
+            ),
             ZhihuServiceError::Gateway(_) => {
                 ("zhihu_error", "知乎暂时无法完成请求，请稍后重试".to_owned())
             }
@@ -246,6 +281,10 @@ impl CommandError {
             DouyinServiceError::Gateway(DouyinGatewayError::RateLimited) => {
                 ("rate_limited", "抖音请求过于频繁，请稍后重试".to_owned())
             }
+            DouyinServiceError::Gateway(DouyinGatewayError::InvalidResponse) => (
+                "incomplete_snapshot",
+                "抖音数据未完整读取，已保留上次收藏".to_owned(),
+            ),
             DouyinServiceError::Gateway(_) => (
                 "douyin_error",
                 "抖音暂时无法完成请求，请稍后重试".to_owned(),
@@ -320,6 +359,13 @@ pub struct SaveCloudAiSettingsInput {
     model: String,
     api_key: Option<String>,
     privacy_consent: bool,
+}
+
+#[tauri::command]
+pub async fn get_sync_statuses(
+    state: State<'_, AppState>,
+) -> Result<Vec<SyncStatusView>, CommandError> {
+    state.sync.latest().await
 }
 
 #[tauri::command]
@@ -417,10 +463,15 @@ pub async fn sync_bilibili_library(
     state: State<'_, AppState>,
 ) -> Result<SyncSummaryView, CommandError> {
     state
-        .bilibili
-        .sync_library()
+        .sync
+        .run(ContentPlatform::Bilibili, async {
+            state
+                .bilibili
+                .sync_library()
+                .await
+                .map_err(CommandError::from_bilibili)
+        })
         .await
-        .map_err(CommandError::from_bilibili)
 }
 
 #[tauri::command]
@@ -516,10 +567,15 @@ pub async fn sync_zhihu_library(
     state: State<'_, AppState>,
 ) -> Result<SyncSummaryView, CommandError> {
     state
-        .zhihu
-        .sync_library()
+        .sync
+        .run(ContentPlatform::Zhihu, async {
+            state
+                .zhihu
+                .sync_library()
+                .await
+                .map_err(CommandError::from_zhihu)
+        })
         .await
-        .map_err(CommandError::from_zhihu)
 }
 
 #[tauri::command]
@@ -612,10 +668,15 @@ pub async fn sync_douyin_library(
     state: State<'_, AppState>,
 ) -> Result<SyncSummaryView, CommandError> {
     state
-        .douyin
-        .sync_library()
+        .sync
+        .run(ContentPlatform::Douyin, async {
+            state
+                .douyin
+                .sync_library()
+                .await
+                .map_err(CommandError::from_douyin)
+        })
         .await
-        .map_err(CommandError::from_douyin)
 }
 
 #[tauri::command]
@@ -756,13 +817,27 @@ pub async fn sync_xiaohongshu_library(
     background: bool,
 ) -> Result<SyncSummaryView, CommandError> {
     state
+        .sync
+        .run(
+            ContentPlatform::Xiaohongshu,
+            sync_xiaohongshu(&app, &state, background),
+        )
+        .await
+}
+
+async fn sync_xiaohongshu(
+    app: &AppHandle,
+    state: &AppState,
+    background: bool,
+) -> Result<SyncSummaryView, CommandError> {
+    state
         .xiaohongshu
         .session()
         .map_err(CommandError::from_xiaohongshu)?;
     let (window, created) = if let Some(window) = app.get_webview_window("xiaohongshu-login") {
         (window, false)
     } else {
-        (build_xiaohongshu_window(&app, background)?, true)
+        (build_xiaohongshu_window(app, background)?, true)
     };
     if !background {
         window
@@ -817,16 +892,27 @@ pub async fn sync_xiaohongshu_library(
             ));
         }
         if last_progress.expected > 0 && notes.len() < last_progress.expected {
-            return Err(CommandError::xiaohongshu_window(&format!(
-                "收藏页显示 {} 条，但本次只完整读取到 {} 条；已保留上次数据，请稍后重试",
-                last_progress.expected,
-                notes.len()
-            )));
+            return Err(CommandError::sync_error(
+                "incomplete_snapshot",
+                &format!(
+                    "收藏页显示 {} 条，但本次只完整读取到 {} 条；已保留上次数据，请稍后重试",
+                    last_progress.expected,
+                    notes.len()
+                ),
+            ));
         }
         let snapshot = normalize_dom_notes(notes, chrono::Utc::now());
+        if snapshot.items.is_empty() {
+            return Err(CommandError::sync_error(
+                "incomplete_snapshot",
+                "未读取到有效笔记，已保留上次收藏",
+            ));
+        }
+        let is_complete =
+            last_progress.expected > 0 && snapshot.items.len() == last_progress.expected;
         state
             .xiaohongshu
-            .sync_items(snapshot)
+            .sync_items(snapshot, is_complete)
             .await
             .map_err(CommandError::from_xiaohongshu)
     }

@@ -1285,3 +1285,16 @@ nav button.active {
     animation-iteration-count: 1 !important;
   }
 }
+
+.source-sync-result {
+  display: grid;
+  gap: 4px;
+  align-content: start;
+  color: var(--ink-soft);
+  font-size: 11px;
+  line-height: 1.45;
+}
+
+.source-sync-result p {
+  margin: 0;
+}

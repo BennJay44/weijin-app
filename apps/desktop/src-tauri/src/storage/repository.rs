@@ -588,19 +588,21 @@ impl SyncRepository for SqliteLibraryRepository {
         let source_type = snapshot.source_type.as_db_value();
         let observed_at = snapshot.observed_at.to_rfc3339();
 
-        sqlx::query(
-            r#"
+        if snapshot.is_complete {
+            sqlx::query(
+                r#"
             UPDATE source_memberships
             SET observed = 0, updated_at = ?
             WHERE platform = ? AND source_type = ? AND remote_source_id = ?
             "#,
-        )
-        .bind(&observed_at)
-        .bind(platform)
-        .bind(source_type)
-        .bind(&snapshot.remote_source_id)
-        .execute(&mut *transaction)
-        .await?;
+            )
+            .bind(&observed_at)
+            .bind(platform)
+            .bind(source_type)
+            .bind(&snapshot.remote_source_id)
+            .execute(&mut *transaction)
+            .await?;
+        }
 
         for item in snapshot.items {
             if item.platform != snapshot.platform {
@@ -908,6 +910,7 @@ mod tests {
         items: Vec<ImportedContent>,
     ) -> SourceSnapshot {
         SourceSnapshot {
+            is_complete: true,
             platform,
             source_type: SourceType::Favourite,
             remote_source_id: folder_id.to_owned(),
@@ -1082,6 +1085,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn partial_snapshot_merges_new_items_without_removing_previous_memberships() {
+        let database = Database::in_memory().await.unwrap();
+        let repository = database.repository();
+        let platform = ContentPlatform::Xiaohongshu;
+        repository
+            .reconcile_source_snapshot(favourite_snapshot(
+                platform,
+                "collection",
+                vec![imported_content(platform, "old")],
+            ))
+            .await
+            .unwrap();
+        let mut partial = favourite_snapshot(
+            platform,
+            "collection",
+            vec![imported_content(platform, "new")],
+        );
+        partial.is_complete = false;
+        repository
+            .reconcile_source_snapshot(partial.clone())
+            .await
+            .unwrap();
+        repository.reconcile_source_snapshot(partial).await.unwrap();
+
+        let memberships: Vec<(String, i64)> = sqlx::query_as(
+            "SELECT v.external_id, sm.observed FROM source_memberships sm
+             JOIN library_entries le ON le.id = sm.entry_id JOIN videos v ON v.id = le.video_id
+             ORDER BY v.external_id",
+        )
+        .fetch_all(&database.pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            memberships,
+            vec![("new".to_owned(), 1), ("old".to_owned(), 1)]
+        );
+    }
+
+    #[tokio::test]
     async fn same_external_id_on_different_platforms_stays_distinct() {
         let database = Database::in_memory().await.expect("应创建测试数据库");
         let repository = database.repository();
@@ -1114,6 +1156,7 @@ mod tests {
         item.saved_at = first_seen;
         repository
             .reconcile_source_snapshot(SourceSnapshot {
+                is_complete: true,
                 platform: ContentPlatform::Xiaohongshu,
                 source_type: SourceType::Favourite,
                 remote_source_id: "xhs-collection".to_owned(),
@@ -1126,6 +1169,7 @@ mod tests {
         item.saved_at = second_seen;
         repository
             .reconcile_source_snapshot(SourceSnapshot {
+                is_complete: true,
                 platform: ContentPlatform::Xiaohongshu,
                 source_type: SourceType::Favourite,
                 remote_source_id: "xhs-collection".to_owned(),

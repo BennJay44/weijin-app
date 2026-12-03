@@ -11,6 +11,7 @@ import {
   getBilibiliAuthStatus,
   getFeed,
   getRecallDetail,
+  getSyncStatuses,
   normalizeCommandError,
   openContentUrl,
   openRecallItem,
@@ -168,6 +169,36 @@ describe("推荐 V3 命令", () => {
     expect(mockedInvoke).toHaveBeenCalledWith("undo_feedback", {
       input: { eventId: "feedback-1" },
     });
+  });
+});
+
+describe("平台同步记录命令", () => {
+  it("读取独立结果及最近完整同步时间", async () => {
+    const statuses = [
+      {
+        platform: "bilibili",
+        status: "partial",
+        importedCount: 2,
+        sourceCount: 1,
+        warningCount: 1,
+        errorCode: "incomplete_snapshot",
+        finishedAt: "2026-12-03T03:00:00Z",
+        lastSuccessAt: "2026-12-02T03:00:00Z",
+      },
+      {
+        platform: "zhihu",
+        status: "failed",
+        importedCount: 0,
+        sourceCount: 0,
+        warningCount: 0,
+        errorCode: "rate_limited",
+        finishedAt: "2026-12-03T03:01:00Z",
+        lastSuccessAt: null,
+      },
+    ];
+    mockedInvoke.mockResolvedValueOnce(statuses);
+    await expect(getSyncStatuses()).resolves.toEqual(statuses);
+    expect(mockedInvoke.mock.calls).toEqual([["get_sync_statuses"]]);
   });
 });
 

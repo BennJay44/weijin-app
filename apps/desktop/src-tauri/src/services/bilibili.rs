@@ -74,6 +74,7 @@ pub struct SyncSummaryView {
     pub imported_count: usize,
     pub source_count: usize,
     pub warning_count: usize,
+    pub warning_code: Option<&'static str>,
     pub synced_at: DateTime<Utc>,
 }
 
@@ -113,11 +114,16 @@ impl BilibiliService {
                 user_id: Some(user.user_id),
                 display_name: Some(user.display_name),
             }),
-            Err(GatewayError::Unauthorized) => {
+            Err(GatewayError::Unauthorized | GatewayError::Http(401)) => {
                 self.credentials.delete()?;
                 Ok(AuthStatusView::disconnected())
             }
-            Err(error) => Err(error.into()),
+            // The saved session can still be retried after a transient verification failure.
+            Err(_) => Ok(AuthStatusView {
+                connected: true,
+                user_id: None,
+                display_name: None,
+            }),
         }
     }
 
@@ -192,9 +198,11 @@ impl BilibiliService {
         let mut imported_count = watch_later.len();
         let mut source_count = 1;
         let mut warning_count = 0;
+        let mut warning_code = None;
 
         self.repository
             .reconcile_source_snapshot(SourceSnapshot {
+                is_complete: true,
                 platform: ContentPlatform::Bilibili,
                 source_type: SourceType::WatchLater,
                 remote_source_id: "watch-later".to_owned(),
@@ -204,10 +212,18 @@ impl BilibiliService {
             })
             .await?;
 
-        let folders = self
+        let folders = match self
             .gateway
             .favourite_folders(&credential, &user.user_id)
-            .await?;
+            .await
+        {
+            Ok(folders) => folders,
+            Err(error) => {
+                warning_count += 1;
+                warning_code = Some(bilibili_sync_issue(&error));
+                Vec::new()
+            }
+        };
         for folder in folders {
             match self.gateway.favourite_items(&credential, &folder.id).await {
                 Ok(items) => {
@@ -215,6 +231,7 @@ impl BilibiliService {
                     source_count += 1;
                     self.repository
                         .reconcile_source_snapshot(SourceSnapshot {
+                            is_complete: true,
                             platform: ContentPlatform::Bilibili,
                             source_type: SourceType::Favourite,
                             remote_source_id: folder.id,
@@ -224,17 +241,30 @@ impl BilibiliService {
                         })
                         .await?;
                 }
-                Err(_) => warning_count += 1,
+                Err(error) => {
+                    let code = bilibili_sync_issue(&error);
+                    warning_count += 1;
+                    if matches!(code, "not_authenticated" | "rate_limited") {
+                        warning_code = Some(code);
+                        break;
+                    }
+                    warning_code.get_or_insert(code);
+                }
             }
         }
 
-        match self.gateway.viewing_history(&credential).await {
-            Ok(progress) => {
-                self.repository
-                    .update_viewing_progress(progress, observed_at)
-                    .await?;
+        if !matches!(warning_code, Some("not_authenticated" | "rate_limited")) {
+            match self.gateway.viewing_history(&credential).await {
+                Ok(progress) => {
+                    self.repository
+                        .update_viewing_progress(progress, observed_at)
+                        .await?;
+                }
+                Err(error) => {
+                    warning_code.get_or_insert(bilibili_sync_issue(&error));
+                    warning_count += 1;
+                }
             }
-            Err(_) => warning_count += 1,
         }
 
         if imported_count > 0 {
@@ -245,6 +275,7 @@ impl BilibiliService {
             imported_count,
             source_count,
             warning_count,
+            warning_code,
             synced_at: observed_at,
         })
     }
@@ -252,5 +283,16 @@ impl BilibiliService {
     pub fn disconnect(&self) -> Result<(), BilibiliServiceError> {
         self.credentials.delete()?;
         Ok(())
+    }
+}
+
+pub(super) fn bilibili_sync_issue(error: &GatewayError) -> &'static str {
+    match error {
+        GatewayError::Unauthorized | GatewayError::Http(401) => "not_authenticated",
+        GatewayError::Http(429) => "rate_limited",
+        GatewayError::IncompleteSnapshot | GatewayError::InvalidResponse => "incomplete_snapshot",
+        GatewayError::Transport(error) if error.is_decode() => "incomplete_snapshot",
+        GatewayError::Transport(_) => "network_error",
+        _ => "bilibili_error",
     }
 }

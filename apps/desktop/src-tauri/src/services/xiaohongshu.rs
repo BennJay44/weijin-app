@@ -70,12 +70,15 @@ impl XiaohongshuService {
     pub async fn sync_items(
         &self,
         result: XhsItems,
+        is_complete: bool,
     ) -> Result<SyncSummaryView, XiaohongshuServiceError> {
         self.session()?;
         let observed_at = Utc::now();
         let imported_count = result.items.len();
+        let is_complete = is_complete && result.skipped_count == 0;
         self.repository
             .reconcile_source_snapshot(SourceSnapshot {
+                is_complete,
                 platform: ContentPlatform::Xiaohongshu,
                 source_type: SourceType::Favourite,
                 remote_source_id: "collection".to_owned(),
@@ -90,7 +93,8 @@ impl XiaohongshuService {
         Ok(SyncSummaryView {
             imported_count,
             source_count: 1,
-            warning_count: result.skipped_count,
+            warning_count: result.skipped_count.max(usize::from(!is_complete)),
+            warning_code: (!is_complete).then_some("incomplete_snapshot"),
             synced_at: observed_at,
         })
     }
