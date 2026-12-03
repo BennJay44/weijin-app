@@ -1,5 +1,6 @@
 mod analysis;
 mod collection;
+mod daily_recall;
 mod jobs;
 mod repository;
 mod sync_history;

@@ -3,6 +3,7 @@ import type { ContentCardView } from "../../shared/commands/contracts";
 type RecallCardProps = {
   item: ContentCardView;
   isSelected: boolean;
+  openedInBatch?: boolean;
   onSelect: (itemId: string) => void;
 };
 
@@ -12,7 +13,7 @@ export function formatDuration(seconds: number): string {
   return `${minutes}:${remainingSeconds.toString().padStart(2, "0")}`;
 }
 
-export function RecallCard({ item, isSelected, onSelect }: RecallCardProps) {
+export function RecallCard({ item, isSelected, openedInBatch, onSelect }: RecallCardProps) {
   const progress = Math.round(item.progressRatio * 100);
   const platformLabel = {
     bilibili: "B 站",
@@ -22,7 +23,7 @@ export function RecallCard({ item, isSelected, onSelect }: RecallCardProps) {
   }[item.platform];
 
   return (
-    <article className={`recall-list-item${isSelected ? " selected" : ""}`}>
+    <article className={`recall-list-item${isSelected ? " selected" : ""}`} data-recall-item-id={item.id}>
       <button
         aria-pressed={isSelected}
         className="recall-select"
@@ -45,7 +46,7 @@ export function RecallCard({ item, isSelected, onSelect }: RecallCardProps) {
         <div className="list-copy">
           <div className="list-reason"><span />{item.reason}</div>
           <h2>{item.title}</h2>
-          <p className="list-meta">{platformLabel} · {item.creator}{progress > 0 ? ` · 已看 ${progress}%` : ""}</p>
+          <p className="list-meta">{platformLabel} · {item.creator}{progress > 0 ? ` · 已看 ${progress}%` : ""}{openedInBatch ? " · 本批已打开" : ""}</p>
           <p className="list-summary">{item.summary ?? "等待整理"}</p>
           <div className="list-tags">
             {item.tags.slice(0, 3).map((tag) => <span key={tag}>{tag}</span>)}

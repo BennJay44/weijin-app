@@ -1,6 +1,6 @@
 use serde::Serialize;
 
-use super::{ConsumptionState, ContentPlatform};
+use super::{ConsumptionState, ContentPlatform, LibraryItem};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -16,6 +16,15 @@ impl CandidatePool {
             Self::OldRediscovery => "old_rediscovery",
             Self::RecentSave => "recent_save",
             Self::Exploration => "exploration",
+        }
+    }
+
+    pub fn from_db_value(value: &str) -> Option<Self> {
+        match value {
+            "old_rediscovery" => Some(Self::OldRediscovery),
+            "recent_save" => Some(Self::RecentSave),
+            "exploration" => Some(Self::Exploration),
+            _ => None,
         }
     }
 
@@ -136,8 +145,37 @@ pub struct RecallItemView {
     pub sources: Vec<String>,
     pub pool: CandidatePool,
     pub reason: String,
+    pub opened_in_batch: bool,
     pub analysis_quality: AnalysisQuality,
     pub content_url: String,
+}
+
+impl RecallItemView {
+    pub fn from_library_item(
+        item: LibraryItem,
+        pool: CandidatePool,
+        reason: String,
+        opened_in_batch: bool,
+    ) -> Self {
+        Self {
+            id: item.id,
+            platform: item.platform,
+            external_id: item.external_id,
+            title: item.title,
+            creator: item.creator,
+            cover_url: item.cover_url,
+            duration_seconds: item.duration_seconds,
+            progress_ratio: item.progress_ratio,
+            summary: item.summary,
+            tags: item.tags,
+            sources: item.sources,
+            pool,
+            reason,
+            opened_in_batch,
+            analysis_quality: item.analysis_quality,
+            content_url: item.content_url,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -146,6 +184,8 @@ pub struct FeedView {
     pub generation_id: String,
     pub algorithm_version: String,
     pub limited_by_cooldown: bool,
+    pub local_day: chrono::NaiveDate,
+    pub saved_batch: bool,
     pub items: Vec<RecallItemView>,
 }
 

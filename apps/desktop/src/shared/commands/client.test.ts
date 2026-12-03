@@ -20,6 +20,8 @@ import {
   openRecallItem,
   pollBilibiliQrLogin,
   prioritizeAnalysisItems,
+  recordFeedVisibility,
+  rotateFeed,
   saveCloudAiSettings,
   startBilibiliQrLogin,
   submitFeedback,
@@ -172,6 +174,29 @@ describe("推荐 V3 命令", () => {
     expect(mockedInvoke).toHaveBeenCalledWith("undo_feedback", {
       input: { eventId: "feedback-1" },
     });
+  });
+});
+
+describe("今日拾回命令", () => {
+  it("把打开和可见条目发到明确的批次，换批使用单独命令", async () => {
+    mockedOpenUrl.mockResolvedValue();
+    mockedInvoke.mockResolvedValue(undefined);
+    await openRecallItem("entry-1", "https://www.bilibili.com/video/BV1Test", "batch-earlier");
+    await recordFeedVisibility("batch-current", ["entry-1", "entry-2"]);
+    await rotateFeed();
+    expect(mockedInvoke.mock.calls).toEqual([
+      ["record_item_open", { itemId: "entry-1", generationId: "batch-earlier" }],
+      ["record_feed_visibility", { generationId: "batch-current", itemIds: ["entry-1", "entry-2"] }],
+      ["rotate_feed"],
+    ]);
+  });
+
+  it("推荐延后反馈携带本批次和用户选定的天数", async () => {
+    mockedInvoke.mockResolvedValue({ eventId: "feedback-1" });
+    await submitFeedback({ itemId: "entry-1", action: "later", generationId: "batch-current", deferDays: 7 });
+    expect(mockedInvoke.mock.calls).toEqual([
+      ["submit_feedback", { input: { itemId: "entry-1", action: "later", generationId: "batch-current", deferDays: 7 } }],
+    ]);
   });
 });
 

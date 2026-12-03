@@ -20,6 +20,7 @@ type RecallDetailPanelProps = {
     itemId: string,
     action: FeedbackAction,
     reason?: NegativeFeedbackReason,
+    deferDays?: number,
   ) => void;
 };
 
@@ -34,7 +35,6 @@ const sourceLabels: Record<AnalysisSourceKind, string> = {
 
 const feedbackActions: ReadonlyArray<{ action: FeedbackAction; label: string }> = [
   { action: "mastered", label: "已掌握" },
-  { action: "later", label: "以后再看" },
   { action: "outdated", label: "已过时" },
 ];
 
@@ -59,9 +59,11 @@ export function RecallDetailPanel({
   emptyMessage,
 }: RecallDetailPanelProps) {
   const [showNegativeReasons, setShowNegativeReasons] = useState(false);
+  const [showDeferChoices, setShowDeferChoices] = useState(false);
 
   useEffect(() => {
     setShowNegativeReasons(false);
+    setShowDeferChoices(false);
   }, [item?.id]);
 
   if (!item) {
@@ -118,6 +120,10 @@ export function RecallDetailPanel({
             <span>↗</span> 查看原内容
           </button>
           {onFeedback ? <div className="detail-feedback" aria-label="处理这条内容">
+            <button aria-expanded={showDeferChoices} disabled={isSubmitting} onClick={() => {
+              setShowNegativeReasons(false);
+              setShowDeferChoices((current) => !current);
+            }} type="button">以后再看</button>
             {feedbackActions.map(({ action, label }) => (
               <button
                 disabled={isSubmitting}
@@ -129,13 +135,28 @@ export function RecallDetailPanel({
             <button
               aria-expanded={showNegativeReasons}
               disabled={isSubmitting}
-              onClick={() => setShowNegativeReasons((current) => !current)}
+              onClick={() => {
+                setShowDeferChoices(false);
+                setShowNegativeReasons((current) => !current);
+              }}
               type="button"
             >
               不感兴趣
             </button>
           </div> : null}
         </div>
+        {showDeferChoices && onFeedback ? (
+          <div className="negative-reasons" role="group" aria-label="选择延后时间">
+            <span>什么时候再看？</span>
+            {[1, 3, 7].map((days) => (
+              <button disabled={isSubmitting} key={days} onClick={() => {
+                setShowDeferChoices(false);
+                onFeedback(item.id, "later", undefined, days);
+              }} type="button">{days} 天后</button>
+            ))}
+          </div>
+        ) : null}
+
         {showNegativeReasons && onFeedback ? (
           <div className="negative-reasons" aria-label="选择不感兴趣的原因">
             <span>减少哪一类推荐？</span>

@@ -45,6 +45,7 @@ export type RecallItemView = ContentCardView & {
   externalId: string;
   sources: string[];
   pool: CandidatePool;
+  openedInBatch: boolean;
 };
 
 export type ConsumptionState = "pending" | "mastered" | "outdated" | "not_interested";
@@ -83,6 +84,8 @@ export type FeedView = {
   generationId: string;
   algorithmVersion: string;
   limitedByCooldown: boolean;
+  localDay: string;
+  savedBatch: boolean;
   items: RecallItemView[];
 };
 
@@ -99,6 +102,7 @@ export type FeedbackInput = {
   itemId: string;
   action: FeedbackAction;
   deferDays?: number;
+  generationId?: string;
   reason?: NegativeFeedbackReason;
 };
 

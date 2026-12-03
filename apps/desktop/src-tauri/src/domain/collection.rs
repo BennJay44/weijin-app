@@ -75,7 +75,7 @@ pub struct LibraryItemView {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ItemOpenOrigin {
-    Feed,
+pub enum ItemOpenOrigin<'a> {
+    Feed(&'a str),
     Library,
 }

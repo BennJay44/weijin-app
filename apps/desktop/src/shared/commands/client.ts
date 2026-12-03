@@ -72,6 +72,18 @@ export async function getFeed(): Promise<FeedView> {
   }
 }
 
+export function rotateFeed(): Promise<FeedView> {
+  return invokeSafely("rotate_feed");
+}
+
+export async function recordFeedVisibility(generationId: string, itemIds: string[]): Promise<void> {
+  try {
+    await invoke("record_feed_visibility", { generationId, itemIds });
+  } catch (error) {
+    throw normalizeCommandError(error);
+  }
+}
+
 export async function searchLibrary(input: LibraryQuery): Promise<LibraryPageView> {
   try {
     return await invoke<LibraryPageView>("search_library", { input });
@@ -260,9 +272,9 @@ export async function undoFeedback(input: UndoFeedbackInput): Promise<FeedbackVi
   }
 }
 
-export async function recordItemOpen(itemId: string): Promise<void> {
+export async function recordItemOpen(itemId: string, generationId?: string): Promise<void> {
   try {
-    await invoke("record_item_open", { itemId });
+    await invoke("record_item_open", generationId ? { itemId, generationId } : { itemId });
   } catch (error) {
     throw normalizeCommandError(error);
   }
@@ -322,8 +334,8 @@ async function openAndRecord(
 }
 
 
-export function openRecallItem(itemId: string, url: string): Promise<{ recorded: boolean }> {
-  return openAndRecord(url, () => recordItemOpen(itemId));
+export function openRecallItem(itemId: string, url: string, generationId?: string): Promise<{ recorded: boolean }> {
+  return openAndRecord(url, () => recordItemOpen(itemId, generationId));
 }
 
 export function openLibraryItem(itemId: string, url: string): Promise<{ recorded: boolean }> {

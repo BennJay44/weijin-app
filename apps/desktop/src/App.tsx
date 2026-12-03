@@ -3,6 +3,7 @@ import { QRCodeSVG } from "qrcode.react";
 import { BrandMark } from "./features/branding/BrandMark";
 import { RecallCard } from "./features/feed/RecallCard";
 import { RecallDetailPanel } from "./features/feed/RecallDetailPanel";
+import { useFeedVisibility } from "./features/feed/useFeedVisibility";
 import { LibraryPage } from "./features/library/LibraryPage";
 import {
   AUTO_SYNC_INTERVAL_MS,
@@ -32,6 +33,7 @@ import {
   openRecallItem,
   pollBilibiliQrLogin,
   prioritizeAnalysisItems,
+  rotateFeed,
   saveCloudAiSettings,
   startBilibiliQrLogin,
   startDouyinLogin,
@@ -177,8 +179,15 @@ function SourceCard({
   );
 }
 
+function currentLocalDay(): string {
+  const now = new Date();
+  const month = String(now.getMonth() + 1).padStart(2, "0");
+  const day = String(now.getDate()).padStart(2, "0");
+  return `${now.getFullYear()}-${month}-${day}`;
+}
+
 async function loadInitialState(loadFeed: () => Promise<number | null>) {
-  const initialItemCount = await loadFeed();
+  await loadFeed();
   const [settings, bilibili, zhihu, douyin, xiaohongshu, statuses] = await Promise.all([
     getAiSettings().catch(() => null),
     getBilibiliAuthStatus().catch(() => disconnected),
@@ -187,7 +196,7 @@ async function loadInitialState(loadFeed: () => Promise<number | null>) {
     getXiaohongshuAuthStatus().catch(() => disconnected),
     getSyncStatuses().catch(() => null),
   ]);
-  return { initialItemCount, settings, bilibili, zhihu, douyin, xiaohongshu, statuses };
+  return { settings, bilibili, zhihu, douyin, xiaohongshu, statuses };
 }
 
 function needsReconnection(status: SyncStatusView | undefined): boolean {
@@ -205,6 +214,7 @@ export function App() {
   const [detail, setDetail] = useState<RecallDetailView | null>(null);
   const [isLoading, setIsLoading] = useState(true);
   const [limitedByCooldown, setLimitedByCooldown] = useState(false);
+  const [savedGenerationId, setSavedGenerationId] = useState<string | null>(null);
   const [isDetailLoading, setIsDetailLoading] = useState(false);
   const [submittingId, setSubmittingId] = useState<string | null>(null);
   const [libraryRevision, setLibraryRevision] = useState(0);
@@ -242,13 +252,14 @@ export function App() {
   const autoSyncInFlight = useRef(false);
   const initialLoad = useRef<ReturnType<typeof loadInitialState> | null>(null);
   const syncingRef = useRef(new Set<ContentPlatform>());
-  const itemsRef = useRef<RecallItemView[]>([]);
   const feedGenerationId = useRef<string | null>(null);
+  const feedDay = useRef<string | null>(null);
+  const feedLoadPending = useRef<Promise<number | null> | null>(null);
+  const feedListRef = useRef<HTMLDivElement>(null);
   const feedbackInFlight = useRef(false);
   const lastAutoSyncAt = useRef<number | null>(null);
   const latestSelectedId = useRef<string | null>(null);
 
-  itemsRef.current = items;
   latestSelectedId.current = selectedId;
 
   const selectedItem = useMemo(
@@ -257,6 +268,7 @@ export function App() {
   );
 
   const visibleItemIds = useMemo(() => items.map((item) => item.id), [items]);
+  useFeedVisibility(feedListRef, page === "feed" ? savedGenerationId : null, visibleItemIds.join("|"));
 
   const activityStatus = useMemo(() => {
     if (autoAnalyzingId !== null) {
@@ -307,33 +319,60 @@ export function App() {
     );
   }, []);
 
-  const loadFeed = useCallback(async (): Promise<number | null> => {
+  const loadFeed = useCallback((replace = false): Promise<number | null> => {
+    if (feedLoadPending.current) return feedLoadPending.current;
     setIsLoading(true);
     setErrorMessage(null);
-    try {
-      const feed = await getFeed();
-      feedGenerationId.current = feed.generationId;
-      setItems(feed.items);
-      setLimitedByCooldown(feed.limitedByCooldown);
-      setUndoState(null);
-      setSelectedId((current) =>
-        current && feed.items.some((item) => item.id === current)
-          ? current
-          : (feed.items[0]?.id ?? null),
-      );
+    const pending = (async () => {
       try {
-        setQueueStatus(await prioritizeAnalysisItems(feed.items.map((item) => item.id)));
+        const feed = await (replace ? rotateFeed() : getFeed());
+        const generationId = feed.savedBatch ? feed.generationId : null;
+        if (feedGenerationId.current !== generationId) {
+          setUndoState(null);
+          if (feedListRef.current) feedListRef.current.scrollTop = 0;
+        }
+        feedGenerationId.current = generationId;
+        feedDay.current = feed.localDay;
+        setSavedGenerationId(generationId);
+        setItems(feed.items);
+        setLimitedByCooldown(feed.limitedByCooldown);
+        setSelectedId((current) =>
+          current && feed.items.some((item) => item.id === current)
+            ? current
+            : (feed.items.find((item) => !item.openedInBatch)?.id ?? feed.items[0]?.id ?? null),
+        );
+        try {
+          setQueueStatus(await prioritizeAnalysisItems(feed.items.map((item) => item.id)));
+        } catch (error) {
+          setErrorMessage(error instanceof Error ? error.message : "后台整理队列初始化失败");
+        }
+        return feed.items.length;
       } catch (error) {
-        setErrorMessage(error instanceof Error ? error.message : "后台整理队列初始化失败");
+        setErrorMessage(error instanceof Error ? error.message : "动态加载失败");
+        return null;
+      } finally {
+        feedLoadPending.current = null;
+        setIsLoading(false);
       }
-      return feed.items.length;
-    } catch (error) {
-      setErrorMessage(error instanceof Error ? error.message : "动态加载失败");
-      return null;
-    } finally {
-      setIsLoading(false);
-    }
+    })();
+    feedLoadPending.current = pending;
+    return pending;
   }, []);
+
+  useEffect(() => {
+    if (page !== "feed") return;
+    // On return from another screen, reconcile feedback and library opens in the saved batch.
+    if (feedDay.current !== null) void loadFeed();
+    const checkDay = () => {
+      if (feedDay.current !== currentLocalDay()) void loadFeed();
+    };
+    window.addEventListener("focus", checkDay);
+    const timer = window.setInterval(checkDay, 60_000);
+    return () => {
+      window.removeEventListener("focus", checkDay);
+      window.clearInterval(timer);
+    };
+  }, [loadFeed, page]);
 
   useEffect(() => {
     if (page !== "feed" || !aiSettings?.enabled || visibleItemIds.length === 0) return;
@@ -395,12 +434,11 @@ export function App() {
   }, []);
 
   const syncManually = useCallback(async (platform: ContentPlatform) => {
-    if (await syncPlatform(platform) && itemsRef.current.length === 0) await loadFeed();
+    if (await syncPlatform(platform)) await loadFeed();
   }, [loadFeed, syncPlatform]);
 
   const runAutoSync = useCallback(async (
     connected: Record<ContentPlatform, boolean>,
-    refreshFeedWhenEmpty: boolean,
   ) => {
     const now = Date.now();
     if (
@@ -421,7 +459,7 @@ export function App() {
           if (await syncPlatform(platform, true)) syncedAny = true;
         },
       })));
-      if (refreshFeedWhenEmpty && syncedAny) {
+      if (syncedAny) {
         await loadFeed();
       }
     } finally {
@@ -433,7 +471,7 @@ export function App() {
   useEffect(() => {
     const pending = initialLoad.current ??= loadInitialState(loadFeed);
     let active = true;
-    void pending.then(({ initialItemCount, settings, bilibili, zhihu, douyin, xiaohongshu, statuses }) => {
+    void pending.then(({ settings, bilibili, zhihu, douyin, xiaohongshu, statuses }) => {
       if (!active) return;
       const previousStatuses: SyncStatuses = {};
       for (const status of statuses ?? []) previousStatuses[status.platform] = status;
@@ -449,7 +487,7 @@ export function App() {
         zhihu: mayAutoSync(zhihu.connected, previousStatuses.zhihu),
         douyin: mayAutoSync(douyin.connected, previousStatuses.douyin),
         xiaohongshu: mayAutoSync(xiaohongshu.connected, previousStatuses.xiaohongshu),
-      }, initialItemCount === 0 || initialItemCount === null);
+      });
     });
     return () => { active = false; };
   }, [loadFeed, runAutoSync]);
@@ -469,7 +507,7 @@ export function App() {
       xiaohongshu: mayAutoSync(Boolean(xiaohongshuAuth?.connected), syncStatuses.xiaohongshu),
     };
     const syncIfDue = () => {
-      void runAutoSync(connected, itemsRef.current.length === 0);
+      void runAutoSync(connected);
     };
     const timer = window.setInterval(syncIfDue, AUTO_SYNC_INTERVAL_MS);
     window.addEventListener("focus", syncIfDue);
@@ -717,11 +755,20 @@ export function App() {
     }
   };
 
-  const handleOpen = async (item: ContentCardView) => {
+  const handleOpen = async (item: ContentCardView, batchId: string | null) => {
     setErrorMessage(null);
     try {
-      const result = await openRecallItem(item.id, item.contentUrl);
-      if (!result.recorded) setErrorMessage("内容已打开，但本地打开记录保存失败");
+      const result = await openRecallItem(item.id, item.contentUrl, batchId ?? undefined);
+      if (!result.recorded) {
+        setErrorMessage("内容已打开，但本地打开记录保存失败");
+      } else if (batchId && batchId === feedGenerationId.current) {
+        setItems((current) => current.map((entry) =>
+          entry.id === item.id ? { ...entry, openedInBatch: true } : entry,
+        ));
+      } else {
+        setItems((current) => current.filter((entry) => entry.id !== item.id));
+        setSelectedId((current) => current === item.id ? null : current);
+      }
     } catch (error) {
       setErrorMessage(error instanceof Error ? error.message : "无法打开内容");
     }
@@ -731,6 +778,8 @@ export function App() {
     itemId: string,
     action: FeedbackAction,
     reason?: NegativeFeedbackReason,
+    deferDays?: number,
+    originGenerationId?: string,
   ) => {
     if (feedbackInFlight.current) return;
     feedbackInFlight.current = true;
@@ -749,13 +798,14 @@ export function App() {
       const result = await submitFeedback({
         itemId,
         action,
-        deferDays: action === "later" ? 3 : undefined,
+        deferDays,
         reason,
+        generationId: originGenerationId,
       });
       const message = action === "not_interested"
         ? "已减少对应类型的推荐"
         : action === "later"
-          ? "已安排以后再看"
+          ? `已安排 ${deferDays ?? 3} 天后再看`
           : action === "outdated"
             ? "已标记为过时"
             : "已标记为掌握";
@@ -893,31 +943,32 @@ export function App() {
         <section className="recall-workspace" aria-label="推荐动态">
           <aside className="feed-column" aria-busy={isLoading}>
             <div className="feed-heading">
-              <div><p className="eyebrow">本次拾回</p><h1>这些还未尽</h1></div>
+              <div><h1>今日拾回</h1></div>
               <div className="feed-heading-actions">
                 <span>{items.length}</span>
-                <button aria-label="换一批推荐" disabled={isLoading} onClick={() => void loadFeed()} type="button">
+                <button aria-label="换一批推荐" disabled={isLoading} onClick={() => void loadFeed(true)} type="button">
                   <span aria-hidden="true">↻</span>{isLoading ? "整理中" : "换一批"}
                 </button>
               </div>
             </div>
-            <div className="feed-list">
+            <div className="feed-list" ref={feedListRef}>
               {isLoading && items.length === 0 ? <p className="empty-state">正在拾回一批内容…</p> : null}
-              {!isLoading && items.length === 0 ? <div className="empty-state"><h2>暂时没有可拾回的内容</h2><p>{syncingPlatforms.length > 0 ? "正在同步收藏，完成后会再试一次。" : anySourceConnected ? "可以去设置查看各平台同步结果。" : "先到设置中连接一个内容来源。"}</p></div> : null}
-              {items.map((item) => <RecallCard isSelected={item.id === selectedId} item={item} key={item.id} onSelect={setSelectedId} />)}
+              {!isLoading && items.length === 0 ? <div className="empty-state"><h2>{savedGenerationId ? "本批暂无待处理内容" : "暂时没有可拾回的内容"}</h2><p>{savedGenerationId ? "可以换一批继续拾回。" : syncingPlatforms.length > 0 ? "正在同步收藏，完成后会再试一次。" : anySourceConnected ? "可以去设置查看各平台同步结果。" : "先到设置中连接一个内容来源。"}</p></div> : null}
+              {items.map((item) => <RecallCard isSelected={item.id === selectedId} item={item} key={item.id} onSelect={setSelectedId} openedInBatch={item.openedInBatch} />)}
               {!isLoading && limitedByCooldown ? (
                 <p className="cooldown-note">优先遵守 5 天未操作、20 天已打开冷却；候选不足时会从较久未出现的内容中温和补足。</p>
               ) : null}
             </div>
           </aside>
           <div className="detail-column">
-            <RecallDetailPanel detail={detail?.itemId === selectedId ? detail : null} isAnalyzing={autoAnalyzingId === selectedId} isLoading={isDetailLoading} isSubmitting={submittingId !== null} item={selectedItem} onFeedback={handleFeedback} onOpen={(item) => void handleOpen(item)} />
+            <RecallDetailPanel detail={detail?.itemId === selectedId ? detail : null} isAnalyzing={autoAnalyzingId === selectedId} isLoading={isDetailLoading} isSubmitting={submittingId !== null} item={selectedItem} onFeedback={(id, action, reason, days) => void handleFeedback(id, action, reason, days, savedGenerationId ?? undefined)}
+              onOpen={(item) => void handleOpen(item, savedGenerationId)} />
           </div>
         </section>
       ) : null}
 
       {page === "library" ? (
-        <LibraryPage onFeedback={(itemId, action, reason) => void handleFeedback(itemId, action, reason)}
+        <LibraryPage onFeedback={(itemId, action, reason, days) => void handleFeedback(itemId, action, reason, days)}
           revision={libraryRevision} submitting={submittingId !== null} />
       ) : null}
 

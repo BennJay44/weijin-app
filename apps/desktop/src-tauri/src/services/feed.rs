@@ -4,7 +4,7 @@ use std::{
     sync::Arc,
 };
 
-use chrono::{DateTime, Duration, Utc};
+use chrono::{DateTime, Duration, Local, NaiveDate, Utc};
 use thiserror::Error;
 use uuid::Uuid;
 
@@ -31,17 +31,23 @@ const RELAXED_EXPOSURE_COOLDOWN_DAYS: i64 = 1;
 pub enum ServiceError {
     #[error("搜索条件无效，请缩短关键词或重试")]
     InvalidLibraryQuery,
+    #[error("曝光记录参数无效")]
+    InvalidVisibility,
     #[error(transparent)]
     Storage(#[from] StorageError),
 }
 
 pub struct FeedService {
     repository: Arc<dyn LibraryRepository>,
+    batch_lock: tokio::sync::Mutex<()>,
 }
 
 impl FeedService {
     pub fn new(repository: Arc<dyn LibraryRepository>) -> Self {
-        Self { repository }
+        Self {
+            repository,
+            batch_lock: Default::default(),
+        }
     }
 
     pub async fn search_library(
@@ -81,6 +87,27 @@ impl FeedService {
 
     pub async fn get_feed(&self) -> Result<FeedView, ServiceError> {
         let now = Utc::now();
+        self.get_feed_for_day(now.with_timezone(&Local).date_naive(), now, false)
+            .await
+    }
+
+    pub async fn rotate_feed(&self) -> Result<FeedView, ServiceError> {
+        let now = Utc::now();
+        self.get_feed_for_day(now.with_timezone(&Local).date_naive(), now, true)
+            .await
+    }
+
+    async fn get_feed_for_day(
+        &self,
+        day: NaiveDate,
+        now: DateTime<Utc>,
+        replace: bool,
+    ) -> Result<FeedView, ServiceError> {
+        let _guard = self.batch_lock.lock().await;
+        let current = self.repository.load_daily_feed(day, now).await?;
+        if !replace && let Some(current) = current {
+            return Ok(current);
+        }
         let (strict_candidates, seeds, signals) = tokio::try_join!(
             self.repository.list_eligible(
                 now,
@@ -117,12 +144,39 @@ impl FeedService {
             generation_id: Uuid::new_v4().to_string(),
             algorithm_version: ALGORITHM_VERSION.to_owned(),
             limited_by_cooldown,
+            local_day: day,
+            saved_batch: false,
             items: views,
         };
-        if !feed.items.is_empty() {
-            self.repository.record_generation(&feed, now).await?;
+        if feed.items.is_empty() {
+            return Ok(current.unwrap_or(feed));
         }
-        Ok(feed)
+
+        self.repository
+            .record_generation(&feed, now, replace)
+            .await?;
+        self.repository
+            .load_daily_feed(day, now)
+            .await?
+            .ok_or_else(|| StorageError::NotFound.into())
+    }
+
+    pub async fn record_visibility(
+        &self,
+        generation_id: &str,
+        item_ids: &[String],
+    ) -> Result<(), ServiceError> {
+        if generation_id.is_empty()
+            || generation_id.len() > 128
+            || item_ids.len() > FEED_LIMIT
+            || item_ids.iter().any(|id| id.is_empty() || id.len() > 256)
+        {
+            return Err(ServiceError::InvalidVisibility);
+        }
+        self.repository
+            .record_visibility(generation_id, item_ids, Utc::now())
+            .await?;
+        Ok(())
     }
 
     pub async fn get_detail(&self, item_id: &str) -> Result<RecallDetailView, ServiceError> {
@@ -135,10 +189,18 @@ impl FeedService {
         action: FeedbackAction,
         defer_days: Option<u32>,
         reason: Option<NegativeFeedbackReason>,
+        generation_id: Option<&str>,
     ) -> Result<FeedbackView, ServiceError> {
         let mutation = self
             .repository
-            .apply_feedback(item_id, action, defer_days, reason, Utc::now())
+            .apply_feedback(
+                item_id,
+                action,
+                defer_days,
+                reason,
+                Utc::now(),
+                generation_id,
+            )
             .await?;
 
         Ok(FeedbackView {
@@ -162,7 +224,7 @@ impl FeedService {
     pub async fn record_open(
         &self,
         item_id: &str,
-        origin: ItemOpenOrigin,
+        origin: ItemOpenOrigin<'_>,
     ) -> Result<(), ServiceError> {
         self.repository
             .record_open(item_id, Utc::now(), origin)
@@ -510,24 +572,7 @@ fn to_view(
     now: DateTime<Utc>,
 ) -> RecallItemView {
     let reason = reason_for(&scored.item, scored.pool, profile, now);
-    let item = scored.item;
-    RecallItemView {
-        id: item.id,
-        platform: item.platform,
-        external_id: item.external_id,
-        title: item.title,
-        creator: item.creator,
-        cover_url: item.cover_url,
-        duration_seconds: item.duration_seconds,
-        progress_ratio: item.progress_ratio,
-        summary: item.summary,
-        tags: item.tags,
-        sources: item.sources,
-        pool: scored.pool,
-        reason,
-        analysis_quality: item.analysis_quality,
-        content_url: item.content_url,
-    }
+    RecallItemView::from_library_item(scored.item, scored.pool, reason, false)
 }
 
 fn reason_for(
@@ -609,7 +654,12 @@ mod tests {
         let service = FeedService::new(Arc::new(database.repository()));
 
         let first = service.get_feed().await.expect("第一批应生成");
-        let second = service.get_feed().await.expect("第二批应生成");
+        let ids: Vec<_> = first.items.iter().map(|item| item.id.clone()).collect();
+        service
+            .record_visibility(&first.generation_id, &ids)
+            .await
+            .unwrap();
+        let second = service.rotate_feed().await.expect("第二批应生成");
         assert!(!first.items.is_empty());
         assert_eq!(second.items.len(), first.items.len());
         assert!(second.limited_by_cooldown);
@@ -621,7 +671,12 @@ mod tests {
         database.seed_demo_data().await.expect("应导入演示数据");
         let repository = database.repository();
         let service = FeedService::new(Arc::new(repository.clone()));
-        service.get_feed().await.expect("第一批应生成并记录曝光");
+        let initial = service.get_feed().await.expect("第一批应生成");
+        let ids: Vec<_> = initial.items.iter().map(|item| item.id.clone()).collect();
+        service
+            .record_visibility(&initial.generation_id, &ids)
+            .await
+            .unwrap();
 
         repository
             .apply_feedback(
@@ -630,11 +685,12 @@ mod tests {
                 None,
                 None,
                 Utc::now(),
+                None,
             )
             .await
             .expect("应模拟已掌握");
         repository
-            .record_open("entry-watch-later", Utc::now(), ItemOpenOrigin::Feed)
+            .record_open("entry-watch-later", Utc::now(), ItemOpenOrigin::Library)
             .await
             .expect("应模拟近期打开");
         repository
@@ -649,10 +705,73 @@ mod tests {
             .await
             .expect("应模拟接近看完");
 
-        let fallback = service.get_feed().await.expect("冷却耗尽后仍应回退");
+        let fallback = service.rotate_feed().await.expect("冷却耗尽后仍应回退");
         assert!(fallback.limited_by_cooldown);
         assert_eq!(fallback.items.len(), 1);
         assert_eq!(fallback.items[0].id, "entry-old-interest");
+    }
+
+    #[tokio::test]
+    async fn daily_batch_survives_reopen_rotation_and_local_day_change() {
+        let path = std::env::temp_dir().join(format!("weijin-daily-{}.db", Uuid::new_v4()));
+        let now = Utc::now();
+        let day = now.date_naive();
+        let database = Database::connect(&path).await.unwrap();
+        database.seed_demo_data().await.unwrap();
+        let service = FeedService::new(Arc::new(database.repository()));
+        let first = service.get_feed_for_day(day, now, false).await.unwrap();
+        assert!(first.saved_batch);
+        let ordered_ids =
+            |feed: &FeedView| feed.items.iter().map(|i| i.id.clone()).collect::<Vec<_>>();
+        drop(service);
+        drop(database);
+
+        let database = Database::connect(&path).await.unwrap();
+        let service = FeedService::new(Arc::new(database.repository()));
+        let resumed = service.get_feed_for_day(day, now, false).await.unwrap();
+        assert_eq!(resumed.generation_id, first.generation_id);
+        assert_eq!(ordered_ids(&resumed), ordered_ids(&first));
+
+        let replaced = service.get_feed_for_day(day, now, true).await.unwrap();
+        assert_ne!(replaced.generation_id, first.generation_id);
+        let resumed = service.get_feed_for_day(day, now, false).await.unwrap();
+        assert_eq!(resumed.generation_id, replaced.generation_id);
+
+        let tomorrow = day.succ_opt().unwrap();
+        let next_day = service
+            .get_feed_for_day(tomorrow, now + Duration::days(1), false)
+            .await
+            .unwrap();
+        assert_eq!(next_day.local_day, tomorrow);
+        assert_ne!(next_day.generation_id, replaced.generation_id);
+        drop(service);
+        drop(database);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn concurrent_first_load_publishes_one_batch_and_demo_replacement_can_refill_it() {
+        let database = Database::in_memory().await.unwrap();
+        database.seed_demo_data().await.unwrap();
+        let repository = database.repository();
+        let a = FeedService::new(Arc::new(repository.clone()));
+        let b = FeedService::new(Arc::new(repository.clone()));
+        let now = Utc::now();
+        let day = now.date_naive();
+        let (left, right) = tokio::try_join!(
+            a.get_feed_for_day(day, now, false),
+            b.get_feed_for_day(day, now, false),
+        )
+        .unwrap();
+        assert_eq!(left.generation_id, right.generation_id);
+
+        repository.remove_demo_data().await.unwrap();
+        let empty = a.get_feed_for_day(day, now, false).await.unwrap();
+        assert!(!empty.saved_batch && empty.items.is_empty());
+        database.seed_demo_data().await.unwrap();
+        let first_real_batch = a.get_feed_for_day(day, now, false).await.unwrap();
+        assert!(first_real_batch.saved_batch);
+        assert_ne!(first_real_batch.generation_id, left.generation_id);
     }
 
     #[test]
@@ -724,18 +843,20 @@ mod tests {
 
         let service = FeedService::new(Arc::new(repository));
         let feed = service.get_feed().await.expect("应生成混合动态");
-        let next_feed = service
-            .get_feed()
+        let visible: Vec<_> = feed.items.iter().map(|item| item.id.clone()).collect();
+        service
+            .record_visibility(&feed.generation_id, &visible)
             .await
-            .expect("严格池仍足够时应生成下一批");
+            .unwrap();
+        let next_feed = service.rotate_feed().await.expect("应生成第二批动态");
+        let first_ids: HashSet<_> = feed.items.iter().map(|item| &item.id).collect();
+
+        assert_eq!(feed.items.len(), FEED_LIMIT);
         let platforms: HashSet<_> = feed
             .items
             .iter()
             .map(|item| item.platform.as_db_value())
             .collect();
-        let first_ids: HashSet<_> = feed.items.iter().map(|item| &item.id).collect();
-
-        assert_eq!(feed.items.len(), FEED_LIMIT);
         assert!(platforms.len() >= 2);
         assert_eq!(next_feed.items.len(), FEED_LIMIT);
         assert!(!next_feed.limited_by_cooldown);

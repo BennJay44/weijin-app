@@ -1,5 +1,5 @@
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, NaiveDate, Utc};
 use sqlx::{FromRow, SqlitePool};
 use thiserror::Error;
 use uuid::Uuid;
@@ -47,9 +47,21 @@ pub trait LibraryRepository: Send + Sync {
     ) -> Result<Vec<InterestProfileSeed>, StorageError>;
     async fn list_interest_signals(&self) -> Result<Vec<InterestSignal>, StorageError>;
     async fn get_recall_detail(&self, item_id: &str) -> Result<RecallDetailView, StorageError>;
+    async fn load_daily_feed(
+        &self,
+        day: NaiveDate,
+        now: DateTime<Utc>,
+    ) -> Result<Option<FeedView>, StorageError>;
     async fn record_generation(
         &self,
         feed: &FeedView,
+        now: DateTime<Utc>,
+        replace: bool,
+    ) -> Result<bool, StorageError>;
+    async fn record_visibility(
+        &self,
+        generation_id: &str,
+        item_ids: &[String],
         now: DateTime<Utc>,
     ) -> Result<(), StorageError>;
     async fn apply_feedback(
@@ -59,6 +71,7 @@ pub trait LibraryRepository: Send + Sync {
         defer_days: Option<u32>,
         reason: Option<NegativeFeedbackReason>,
         now: DateTime<Utc>,
+        generation_id: Option<&str>,
     ) -> Result<FeedbackMutation, StorageError>;
     async fn undo_feedback(
         &self,
@@ -69,7 +82,7 @@ pub trait LibraryRepository: Send + Sync {
         &self,
         item_id: &str,
         now: DateTime<Utc>,
-        origin: ItemOpenOrigin,
+        origin: ItemOpenOrigin<'_>,
     ) -> Result<(), StorageError>;
 }
 
@@ -97,7 +110,7 @@ impl SqliteLibraryRepository {
 }
 
 #[derive(FromRow)]
-struct LibraryRow {
+pub(super) struct LibraryRow {
     id: String,
     platform: String,
     external_id: String,
@@ -345,44 +358,30 @@ impl LibraryRepository for SqliteLibraryRepository {
         })
     }
 
+    async fn load_daily_feed(
+        &self,
+        day: NaiveDate,
+        now: DateTime<Utc>,
+    ) -> Result<Option<FeedView>, StorageError> {
+        super::daily_recall::load(&self.pool, day, now).await
+    }
+
     async fn record_generation(
         &self,
         feed: &FeedView,
         now: DateTime<Utc>,
-    ) -> Result<(), StorageError> {
-        let mut transaction = self.pool.begin().await?;
-        sqlx::query(
-            "INSERT INTO recommendation_generations (id, algorithm_version, generated_at) VALUES (?, ?, ?)",
-        )
-        .bind(&feed.generation_id)
-        .bind(&feed.algorithm_version)
-        .bind(now.to_rfc3339())
-        .execute(&mut *transaction)
-        .await?;
+        replace: bool,
+    ) -> Result<bool, StorageError> {
+        super::daily_recall::save(&self.pool, feed, now, replace).await
+    }
 
-        for (position, item) in feed.items.iter().enumerate() {
-            let position = i64::try_from(position)
-                .map_err(|_| StorageError::InvalidData("推荐位置超出数据库整数范围".to_owned()))?;
-            sqlx::query(
-                r#"
-                INSERT INTO recommendation_exposures (
-                    id, generation_id, entry_id, candidate_pool,
-                    reason_code, position, shown_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?)
-                "#,
-            )
-            .bind(Uuid::new_v4().to_string())
-            .bind(&feed.generation_id)
-            .bind(&item.id)
-            .bind(item.pool.as_db_value())
-            .bind(item.pool.as_db_value())
-            .bind(position)
-            .bind(now.to_rfc3339())
-            .execute(&mut *transaction)
-            .await?;
-        }
-        transaction.commit().await?;
-        Ok(())
+    async fn record_visibility(
+        &self,
+        generation_id: &str,
+        item_ids: &[String],
+        now: DateTime<Utc>,
+    ) -> Result<(), StorageError> {
+        super::daily_recall::record_visibility(&self.pool, generation_id, item_ids, now).await
     }
 
     async fn apply_feedback(
@@ -392,8 +391,21 @@ impl LibraryRepository for SqliteLibraryRepository {
         defer_days: Option<u32>,
         reason: Option<NegativeFeedbackReason>,
         now: DateTime<Utc>,
+        generation_id: Option<&str>,
     ) -> Result<FeedbackMutation, StorageError> {
         let mut transaction = self.pool.begin().await?;
+        if let Some(generation_id) = generation_id {
+            let member: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM recommendation_batch_items WHERE generation_id = ? AND entry_id = ?)",
+            )
+            .bind(generation_id)
+            .bind(item_id)
+            .fetch_one(&mut *transaction)
+            .await?;
+            if !member {
+                return Err(StorageError::NotFound);
+            }
+        }
         let target = sqlx::query_as::<_, FeedbackTargetRow>(
             r#"
             SELECT
@@ -438,9 +450,9 @@ impl LibraryRepository for SqliteLibraryRepository {
             r#"
             INSERT INTO feedback_events (
                 id, entry_id, action, deferred_until, reason_kind,
-                previous_state, previous_deferred_until, created_at
+                previous_state, previous_deferred_until, created_at, generation_id
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
             "#,
         )
         .bind(&event_id)
@@ -451,6 +463,7 @@ impl LibraryRepository for SqliteLibraryRepository {
         .bind(&target.state)
         .bind(&target.deferred_until)
         .bind(now.to_rfc3339())
+        .bind(generation_id)
         .execute(&mut *transaction)
         .await?;
 
@@ -568,7 +581,7 @@ impl LibraryRepository for SqliteLibraryRepository {
         &self,
         item_id: &str,
         now: DateTime<Utc>,
-        origin: ItemOpenOrigin,
+        origin: ItemOpenOrigin<'_>,
     ) -> Result<(), StorageError> {
         let mut transaction = self.pool.begin().await?;
         let result = sqlx::query(
@@ -583,23 +596,13 @@ impl LibraryRepository for SqliteLibraryRepository {
         if result.rows_affected() == 0 {
             return Err(StorageError::NotFound);
         }
-        if origin == ItemOpenOrigin::Feed {
-            sqlx::query(
-                r#"
-            UPDATE recommendation_exposures
-            SET opened_at = ?
-            WHERE id = (
-                SELECT id
-                FROM recommendation_exposures
-                WHERE entry_id = ? AND opened_at IS NULL
-                ORDER BY shown_at DESC
-                LIMIT 1
+        if let ItemOpenOrigin::Feed(generation_id) = origin {
+            super::daily_recall::record_open(
+                &mut transaction,
+                generation_id,
+                item_id,
+                &now.to_rfc3339(),
             )
-            "#,
-            )
-            .bind(now.to_rfc3339())
-            .bind(item_id)
-            .execute(&mut *transaction)
             .await?;
         }
         transaction.commit().await?;
@@ -837,7 +840,7 @@ impl SyncRepository for SqliteLibraryRepository {
     }
 }
 
-fn row_to_library_item(row: LibraryRow) -> Result<LibraryItem, StorageError> {
+pub(super) fn row_to_library_item(row: LibraryRow) -> Result<LibraryItem, StorageError> {
     let tags = serde_json::from_str(&row.tags_json)
         .map_err(|error| StorageError::InvalidData(format!("标签解析失败: {error}")))?;
     let sources = row
@@ -963,6 +966,7 @@ mod tests {
                 None,
                 None,
                 Utc::now(),
+                None,
             )
             .await
             .expect("终止反馈应保存");
@@ -1018,6 +1022,7 @@ mod tests {
                 Some(3),
                 None,
                 now,
+                None,
             )
             .await
             .expect("延期反馈应保存");
@@ -1253,6 +1258,7 @@ mod tests {
                 None,
                 Some(NegativeFeedbackReason::Format),
                 Utc::now(),
+                None,
             )
             .await
             .expect("形式反馈应保存");
@@ -1320,6 +1326,7 @@ mod tests {
                     (action == FeedbackAction::NotInterested)
                         .then_some(NegativeFeedbackReason::ItemOnly),
                     Utc::now(),
+                    None,
                 )
                 .await
                 .expect("中性终止反馈应保存");
@@ -1335,7 +1342,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn record_open_marks_latest_exposure_and_enforces_twenty_day_cooldown() {
+    async fn record_open_marks_exact_exposure_and_enforces_twenty_day_cooldown() {
         let database = Database::in_memory().await.expect("应创建测试数据库");
         database.seed_demo_data().await.expect("应导入演示数据");
         let repository = database.repository();
@@ -1349,6 +1356,8 @@ mod tests {
             generation_id: Uuid::new_v4().to_string(),
             algorithm_version: "test-v3".to_owned(),
             limited_by_cooldown: false,
+            local_day: now.date_naive(),
+            saved_batch: true,
             items: vec![crate::domain::RecallItemView {
                 id: item.id.clone(),
                 platform: item.platform,
@@ -1363,19 +1372,24 @@ mod tests {
                 sources: item.sources.clone(),
                 pool: crate::domain::CandidatePool::OldRediscovery,
                 reason: "测试".to_owned(),
+                opened_in_batch: false,
                 analysis_quality: item.analysis_quality,
                 content_url: item.content_url.clone(),
             }],
         };
         repository
-            .record_generation(&feed, now)
+            .record_generation(&feed, now, false)
+            .await
+            .expect("应保存批次");
+        repository
+            .record_visibility(&feed.generation_id, std::slice::from_ref(&item.id), now)
             .await
             .expect("应记录曝光");
         repository
             .record_open(
                 &item.id,
                 now + chrono::Duration::minutes(1),
-                ItemOpenOrigin::Feed,
+                ItemOpenOrigin::Feed(&feed.generation_id),
             )
             .await
             .expect("应记录打开");

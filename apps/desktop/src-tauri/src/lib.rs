@@ -19,11 +19,11 @@ use commands::{
     disconnect_xiaohongshu, disconnect_zhihu, get_ai_settings, get_analysis_card_updates,
     get_analysis_queue_status, get_bilibili_auth_status, get_douyin_auth_status, get_feed,
     get_recall_detail, get_sync_statuses, get_xiaohongshu_auth_status, get_zhihu_auth_status,
-    list_library_folders, poll_bilibili_qr_login, prioritize_analysis_items, record_item_open,
-    record_library_item_open, save_cloud_ai_settings, search_library, start_bilibili_qr_login,
-    start_douyin_login, start_xiaohongshu_login, start_zhihu_login, submit_feedback,
-    sync_bilibili_library, sync_douyin_library, sync_xiaohongshu_library, sync_zhihu_library,
-    undo_feedback,
+    list_library_folders, poll_bilibili_qr_login, prioritize_analysis_items,
+    record_feed_visibility, record_item_open, record_library_item_open, rotate_feed,
+    save_cloud_ai_settings, search_library, start_bilibili_qr_login, start_douyin_login,
+    start_xiaohongshu_login, start_zhihu_login, submit_feedback, sync_bilibili_library,
+    sync_douyin_library, sync_xiaohongshu_library, sync_zhihu_library, undo_feedback,
 };
 use services::{
     AnalysisService, BilibiliService, DouyinService, FeedService, XiaohongshuService, ZhihuService,
@@ -104,6 +104,8 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             get_feed,
+            rotate_feed,
+            record_feed_visibility,
             search_library,
             list_library_folders,
             record_library_item_open,

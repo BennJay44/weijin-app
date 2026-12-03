@@ -65,6 +65,7 @@ pub struct FeedbackInput {
     pub action: FeedbackAction,
     pub defer_days: Option<u32>,
     pub reason: Option<NegativeFeedbackReason>,
+    pub generation_id: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -95,6 +96,7 @@ impl CommandError {
     fn from_service(error: ServiceError) -> Self {
         let code = match &error {
             ServiceError::InvalidLibraryQuery => "invalid_library_query",
+            ServiceError::InvalidVisibility => "invalid_visibility",
             ServiceError::Storage(crate::storage::StorageError::NotFound) => "not_found",
             ServiceError::Storage(crate::storage::StorageError::Transition(_)) => {
                 "invalid_transition"
@@ -379,6 +381,28 @@ pub async fn get_feed(state: State<'_, AppState>) -> Result<FeedView, CommandErr
 }
 
 #[tauri::command]
+pub async fn rotate_feed(state: State<'_, AppState>) -> Result<FeedView, CommandError> {
+    state
+        .feed
+        .rotate_feed()
+        .await
+        .map_err(CommandError::from_service)
+}
+
+#[tauri::command]
+pub async fn record_feed_visibility(
+    state: State<'_, AppState>,
+    generation_id: String,
+    item_ids: Vec<String>,
+) -> Result<(), CommandError> {
+    state
+        .feed
+        .record_visibility(&generation_id, &item_ids)
+        .await
+        .map_err(CommandError::from_service)
+}
+
+#[tauri::command]
 pub async fn search_library(
     state: State<'_, AppState>,
     input: LibraryQuery,
@@ -432,7 +456,13 @@ pub async fn submit_feedback(
 ) -> Result<FeedbackView, CommandError> {
     state
         .feed
-        .submit_feedback(&input.item_id, input.action, input.defer_days, input.reason)
+        .submit_feedback(
+            &input.item_id,
+            input.action,
+            input.defer_days,
+            input.reason,
+            input.generation_id.as_deref(),
+        )
         .await
         .map_err(CommandError::from_service)
 }
@@ -453,10 +483,14 @@ pub async fn undo_feedback(
 pub async fn record_item_open(
     state: State<'_, AppState>,
     item_id: String,
+    generation_id: Option<String>,
 ) -> Result<(), CommandError> {
+    let origin = generation_id
+        .as_deref()
+        .map_or(ItemOpenOrigin::Library, ItemOpenOrigin::Feed);
     state
         .feed
-        .record_open(&item_id, ItemOpenOrigin::Feed)
+        .record_open(&item_id, origin)
         .await
         .map_err(CommandError::from_service)
 }

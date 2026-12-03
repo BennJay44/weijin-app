@@ -40,7 +40,7 @@ function toCard(item: LibraryItemView) {
 type LibraryPageProps = {
   revision: number;
   submitting: boolean;
-  onFeedback: (itemId: string, action: FeedbackAction, reason?: NegativeFeedbackReason) => void;
+  onFeedback: (itemId: string, action: FeedbackAction, reason?: NegativeFeedbackReason, deferDays?: number) => void;
 };
 
 export function LibraryPage({ revision, submitting, onFeedback }: LibraryPageProps) {
