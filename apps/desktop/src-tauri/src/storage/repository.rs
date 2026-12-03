@@ -7,9 +7,9 @@ use uuid::Uuid;
 use crate::domain::{
     AnalysisQuality, AnalysisSourceKind, CURRENT_ANALYSIS_VERSION, ConsumptionState,
     ContentPlatform, FeedView, FeedbackAction, FeedbackMutation, InterestDimension,
-    InterestProfileSeed, InterestSignal, LibraryItem, NegativeFeedbackReason, RecallDetailView,
-    SourceSnapshot, TransitionError, ViewingProgress, apply_feedback, feedback_signals,
-    validate_feedback_reason,
+    InterestProfileSeed, InterestSignal, ItemOpenOrigin, LibraryFolderView, LibraryItem,
+    LibraryPageView, LibraryQuery, NegativeFeedbackReason, RecallDetailView, SourceSnapshot,
+    TransitionError, ViewingProgress, apply_feedback, feedback_signals, validate_feedback_reason,
 };
 
 #[derive(Debug, Error)]
@@ -30,6 +30,12 @@ pub enum StorageError {
 
 #[async_trait]
 pub trait LibraryRepository: Send + Sync {
+    async fn search_library(
+        &self,
+        input: &LibraryQuery,
+        now: DateTime<Utc>,
+    ) -> Result<LibraryPageView, StorageError>;
+    async fn list_library_folders(&self) -> Result<Vec<LibraryFolderView>, StorageError>;
     async fn list_eligible(
         &self,
         now: DateTime<Utc>,
@@ -59,7 +65,12 @@ pub trait LibraryRepository: Send + Sync {
         event_id: &str,
         now: DateTime<Utc>,
     ) -> Result<FeedbackMutation, StorageError>;
-    async fn record_open(&self, item_id: &str, now: DateTime<Utc>) -> Result<(), StorageError>;
+    async fn record_open(
+        &self,
+        item_id: &str,
+        now: DateTime<Utc>,
+        origin: ItemOpenOrigin,
+    ) -> Result<(), StorageError>;
 }
 
 #[async_trait]
@@ -151,6 +162,18 @@ struct RecallDetailRow {
 
 #[async_trait]
 impl LibraryRepository for SqliteLibraryRepository {
+    async fn search_library(
+        &self,
+        input: &LibraryQuery,
+        now: DateTime<Utc>,
+    ) -> Result<LibraryPageView, StorageError> {
+        super::collection::search(&self.pool, input, now).await
+    }
+
+    async fn list_library_folders(&self) -> Result<Vec<LibraryFolderView>, StorageError> {
+        super::collection::folders(&self.pool).await
+    }
+
     async fn list_eligible(
         &self,
         now: DateTime<Utc>,
@@ -299,7 +322,7 @@ impl LibraryRepository for SqliteLibraryRepository {
                 COALESCE(a.source_kind, 'pending') AS source_kind
             FROM library_entries le
             JOIN videos v ON v.id = le.video_id
-            LEFT JOIN analyses a ON a.video_id = v.id AND a.is_current = 1
+            LEFT JOIN analyses a ON a.video_id = v.id AND a.is_current = 1 AND a.status = 'complete'
                 AND (a.analysis_version = ? OR a.provider = 'fixture')
             WHERE le.id = ?
             "#,
@@ -541,7 +564,12 @@ impl LibraryRepository for SqliteLibraryRepository {
         })
     }
 
-    async fn record_open(&self, item_id: &str, now: DateTime<Utc>) -> Result<(), StorageError> {
+    async fn record_open(
+        &self,
+        item_id: &str,
+        now: DateTime<Utc>,
+        origin: ItemOpenOrigin,
+    ) -> Result<(), StorageError> {
         let mut transaction = self.pool.begin().await?;
         let result = sqlx::query(
             "UPDATE library_entries SET last_opened_at = ?, updated_at = ? WHERE id = ?",
@@ -555,8 +583,9 @@ impl LibraryRepository for SqliteLibraryRepository {
         if result.rows_affected() == 0 {
             return Err(StorageError::NotFound);
         }
-        sqlx::query(
-            r#"
+        if origin == ItemOpenOrigin::Feed {
+            sqlx::query(
+                r#"
             UPDATE recommendation_exposures
             SET opened_at = ?
             WHERE id = (
@@ -567,11 +596,12 @@ impl LibraryRepository for SqliteLibraryRepository {
                 LIMIT 1
             )
             "#,
-        )
-        .bind(now.to_rfc3339())
-        .bind(item_id)
-        .execute(&mut *transaction)
-        .await?;
+            )
+            .bind(now.to_rfc3339())
+            .bind(item_id)
+            .execute(&mut *transaction)
+            .await?;
+        }
         transaction.commit().await?;
         Ok(())
     }
@@ -1342,7 +1372,11 @@ mod tests {
             .await
             .expect("应记录曝光");
         repository
-            .record_open(&item.id, now + chrono::Duration::minutes(1))
+            .record_open(
+                &item.id,
+                now + chrono::Duration::minutes(1),
+                ItemOpenOrigin::Feed,
+            )
             .await
             .expect("应记录打开");
 

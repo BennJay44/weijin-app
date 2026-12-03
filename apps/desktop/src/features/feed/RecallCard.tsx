@@ -1,7 +1,7 @@
-import type { RecallItemView } from "../../shared/commands/contracts";
+import type { ContentCardView } from "../../shared/commands/contracts";
 
 type RecallCardProps = {
-  item: RecallItemView;
+  item: ContentCardView;
   isSelected: boolean;
   onSelect: (itemId: string) => void;
 };

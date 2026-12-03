@@ -8,8 +8,8 @@ use uuid::Uuid;
 
 use crate::{
     domain::{
-        ContentPlatform, FeedView, FeedbackAction, FeedbackView, NegativeFeedbackReason,
-        RecallDetailView,
+        ContentPlatform, FeedView, FeedbackAction, FeedbackView, ItemOpenOrigin, LibraryFolderView,
+        LibraryPageView, LibraryQuery, NegativeFeedbackReason, RecallDetailView,
     },
     services::{
         AiSettingsView, AnalysisBatchView, AnalysisCardUpdateView, AnalysisQueueStatusView,
@@ -94,6 +94,7 @@ impl CommandError {
 
     fn from_service(error: ServiceError) -> Self {
         let code = match &error {
+            ServiceError::InvalidLibraryQuery => "invalid_library_query",
             ServiceError::Storage(crate::storage::StorageError::NotFound) => "not_found",
             ServiceError::Storage(crate::storage::StorageError::Transition(_)) => {
                 "invalid_transition"
@@ -378,6 +379,41 @@ pub async fn get_feed(state: State<'_, AppState>) -> Result<FeedView, CommandErr
 }
 
 #[tauri::command]
+pub async fn search_library(
+    state: State<'_, AppState>,
+    input: LibraryQuery,
+) -> Result<LibraryPageView, CommandError> {
+    state
+        .feed
+        .search_library(&input)
+        .await
+        .map_err(CommandError::from_service)
+}
+
+#[tauri::command]
+pub async fn list_library_folders(
+    state: State<'_, AppState>,
+) -> Result<Vec<LibraryFolderView>, CommandError> {
+    state
+        .feed
+        .list_library_folders()
+        .await
+        .map_err(CommandError::from_service)
+}
+
+#[tauri::command]
+pub async fn record_library_item_open(
+    state: State<'_, AppState>,
+    item_id: String,
+) -> Result<(), CommandError> {
+    state
+        .feed
+        .record_open(&item_id, ItemOpenOrigin::Library)
+        .await
+        .map_err(CommandError::from_service)
+}
+
+#[tauri::command]
 pub async fn get_recall_detail(
     state: State<'_, AppState>,
     item_id: String,
@@ -420,7 +456,7 @@ pub async fn record_item_open(
 ) -> Result<(), CommandError> {
     state
         .feed
-        .record_open(&item_id)
+        .record_open(&item_id, ItemOpenOrigin::Feed)
         .await
         .map_err(CommandError::from_service)
 }

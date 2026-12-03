@@ -11,8 +11,9 @@ use uuid::Uuid;
 use crate::{
     domain::{
         AnalysisQuality, CandidatePool, FeedView, FeedbackAction, FeedbackView, InterestDimension,
-        InterestProfileSeed, InterestSignal, LibraryItem, NegativeFeedbackReason, RecallDetailView,
-        RecallItemView, effective_topic_tags, infer_content_format,
+        InterestProfileSeed, InterestSignal, ItemOpenOrigin, LibraryFolderView, LibraryItem,
+        LibraryPageView, LibraryQuery, NegativeFeedbackReason, RecallDetailView, RecallItemView,
+        effective_topic_tags, infer_content_format,
     },
     storage::{LibraryRepository, StorageError},
 };
@@ -28,6 +29,8 @@ const RELAXED_EXPOSURE_COOLDOWN_DAYS: i64 = 1;
 
 #[derive(Debug, Error)]
 pub enum ServiceError {
+    #[error("搜索条件无效，请缩短关键词或重试")]
+    InvalidLibraryQuery,
     #[error(transparent)]
     Storage(#[from] StorageError),
 }
@@ -39,6 +42,41 @@ pub struct FeedService {
 impl FeedService {
     pub fn new(repository: Arc<dyn LibraryRepository>) -> Self {
         Self { repository }
+    }
+
+    pub async fn search_library(
+        &self,
+        input: &LibraryQuery,
+    ) -> Result<LibraryPageView, ServiceError> {
+        let invalid_cursor = input.cursor.as_ref().is_some_and(|cursor| {
+            cursor.item_id.is_empty()
+                || cursor.item_id.len() > 256
+                || cursor.saved_at.len() > 40
+                || DateTime::parse_from_rfc3339(&cursor.saved_at).is_err()
+        });
+        let invalid_folder = input.folder.as_ref().is_some_and(|folder| {
+            folder.remote_source_id.is_empty()
+                || folder.remote_source_id.len() > 512
+                || input
+                    .platform
+                    .is_some_and(|platform| platform != folder.platform)
+        });
+        if input.query.chars().count() > 200
+            || input.query.contains('\0')
+            || input.query.split_whitespace().count() > 12
+            || invalid_cursor
+            || invalid_folder
+            || input
+                .saved_within_days
+                .is_some_and(|days| !(1..=3660).contains(&days))
+        {
+            return Err(ServiceError::InvalidLibraryQuery);
+        }
+        Ok(self.repository.search_library(input, Utc::now()).await?)
+    }
+
+    pub async fn list_library_folders(&self) -> Result<Vec<LibraryFolderView>, ServiceError> {
+        Ok(self.repository.list_library_folders().await?)
     }
 
     pub async fn get_feed(&self) -> Result<FeedView, ServiceError> {
@@ -121,8 +159,14 @@ impl FeedService {
         })
     }
 
-    pub async fn record_open(&self, item_id: &str) -> Result<(), ServiceError> {
-        self.repository.record_open(item_id, Utc::now()).await?;
+    pub async fn record_open(
+        &self,
+        item_id: &str,
+        origin: ItemOpenOrigin,
+    ) -> Result<(), ServiceError> {
+        self.repository
+            .record_open(item_id, Utc::now(), origin)
+            .await?;
         Ok(())
     }
 }
@@ -590,7 +634,7 @@ mod tests {
             .await
             .expect("应模拟已掌握");
         repository
-            .record_open("entry-watch-later", Utc::now())
+            .record_open("entry-watch-later", Utc::now(), ItemOpenOrigin::Feed)
             .await
             .expect("应模拟近期打开");
         repository

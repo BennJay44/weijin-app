@@ -4,18 +4,19 @@ import type {
   FeedbackAction,
   NegativeFeedbackReason,
   RecallDetailView,
-  RecallItemView,
+  ContentCardView,
 } from "../../shared/commands/contracts";
 import { formatDuration } from "./RecallCard";
 
 type RecallDetailPanelProps = {
-  item: RecallItemView | null;
+  item: ContentCardView | null;
   detail: RecallDetailView | null;
   isLoading: boolean;
   isAnalyzing: boolean;
   isSubmitting: boolean;
-  onOpen: (item: RecallItemView) => void;
-  onFeedback: (
+  onOpen: (item: ContentCardView) => void;
+  emptyMessage?: string;
+  onFeedback?: (
     itemId: string,
     action: FeedbackAction,
     reason?: NegativeFeedbackReason,
@@ -55,6 +56,7 @@ export function RecallDetailPanel({
   isSubmitting,
   onOpen,
   onFeedback,
+  emptyMessage,
 }: RecallDetailPanelProps) {
   const [showNegativeReasons, setShowNegativeReasons] = useState(false);
 
@@ -63,7 +65,11 @@ export function RecallDetailPanel({
   }, [item?.id]);
 
   if (!item) {
-    return <div className="detail-empty"><span>○</span><h2>从一条未尽开始</h2><p>选择左侧内容，重新接上当时的兴趣。</p></div>;
+    return <div className="detail-empty"><span aria-hidden="true">○</span>{emptyMessage ? (
+      <p>{emptyMessage}</p>
+    ) : (
+      <><h2>从一条未尽开始</h2><p>选择左侧内容，重新接上当时的兴趣。</p></>
+    )}</div>;
   }
 
   const sourceKind = detail?.sourceKind ?? "pending";
@@ -111,7 +117,7 @@ export function RecallDetailPanel({
           <button className="watch-button" onClick={() => onOpen(item)} type="button">
             <span>↗</span> 查看原内容
           </button>
-          <div className="detail-feedback" aria-label="处理这条内容">
+          {onFeedback ? <div className="detail-feedback" aria-label="处理这条内容">
             {feedbackActions.map(({ action, label }) => (
               <button
                 disabled={isSubmitting}
@@ -128,9 +134,9 @@ export function RecallDetailPanel({
             >
               不感兴趣
             </button>
-          </div>
+          </div> : null}
         </div>
-        {showNegativeReasons ? (
+        {showNegativeReasons && onFeedback ? (
           <div className="negative-reasons" aria-label="选择不感兴趣的原因">
             <span>减少哪一类推荐？</span>
             {negativeReasons.map(({ reason, label }) => (

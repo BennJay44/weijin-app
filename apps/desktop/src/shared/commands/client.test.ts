@@ -12,6 +12,9 @@ import {
   getFeed,
   getRecallDetail,
   getSyncStatuses,
+  listLibraryFolders,
+  openLibraryItem,
+  searchLibrary,
   normalizeCommandError,
   openContentUrl,
   openRecallItem,
@@ -169,6 +172,34 @@ describe("推荐 V3 命令", () => {
     expect(mockedInvoke).toHaveBeenCalledWith("undo_feedback", {
       input: { eventId: "feedback-1" },
     });
+  });
+});
+
+describe("收藏库命令", () => {
+  it("传递联合筛选和分页游标，不读取推荐批次", async () => {
+    const folder = { platform: "bilibili", sourceType: "favourite", remoteSourceId: "1" } as const;
+    const input = {
+      query: "SQLite 量化",
+      platform: "bilibili",
+      folder,
+      status: "deferred",
+      savedWithinDays: 30,
+      cursor: { savedAt: "2026-12-01T00:00:00+00:00", itemId: "entry-1" },
+    } as const;
+    const page = { items: [], nextCursor: null };
+    mockedInvoke.mockResolvedValueOnce([{ key: folder, name: "技术" }]).mockResolvedValueOnce(page);
+    await expect(listLibraryFolders()).resolves.toEqual([{ key: folder, name: "技术" }]);
+    await expect(searchLibrary(input)).resolves.toEqual(page);
+    expect(mockedInvoke.mock.calls).toEqual([["list_library_folders"], ["search_library", { input }]]);
+  });
+
+  it("只在浏览器接收请求后记录收藏库来源", async () => {
+    const url = "https://www.bilibili.com/video/BV1Test";
+    mockedOpenUrl.mockRejectedValueOnce(new Error("open failed")).mockResolvedValueOnce();
+    await expect(openLibraryItem("item-1", url)).rejects.toMatchObject({ code: "external_open_failed" });
+    expect(mockedInvoke).not.toHaveBeenCalled();
+    await expect(openLibraryItem("item-1", url)).resolves.toEqual({ recorded: true });
+    expect(mockedInvoke.mock.calls).toEqual([["record_library_item_open", { itemId: "item-1" }]]);
   });
 });
 

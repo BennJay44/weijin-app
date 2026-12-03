@@ -3,6 +3,7 @@ import { QRCodeSVG } from "qrcode.react";
 import { BrandMark } from "./features/branding/BrandMark";
 import { RecallCard } from "./features/feed/RecallCard";
 import { RecallDetailPanel } from "./features/feed/RecallDetailPanel";
+import { LibraryPage } from "./features/library/LibraryPage";
 import {
   AUTO_SYNC_INTERVAL_MS,
   isAutoSyncDue,
@@ -48,6 +49,7 @@ import type {
   AnalysisCardUpdateView,
   AnalysisQueueStatusView,
   BilibiliAuthStatus,
+  ContentCardView,
   ContentPlatform,
   DouyinAuthStatus,
   FeedbackAction,
@@ -197,7 +199,7 @@ function mayAutoSync(connected: boolean, status: SyncStatusView | undefined): bo
 }
 
 export function App() {
-  const [page, setPage] = useState<"feed" | "settings">("feed");
+  const [page, setPage] = useState<"feed" | "library" | "settings">("feed");
   const [items, setItems] = useState<RecallItemView[]>([]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [detail, setDetail] = useState<RecallDetailView | null>(null);
@@ -205,6 +207,7 @@ export function App() {
   const [limitedByCooldown, setLimitedByCooldown] = useState(false);
   const [isDetailLoading, setIsDetailLoading] = useState(false);
   const [submittingId, setSubmittingId] = useState<string | null>(null);
+  const [libraryRevision, setLibraryRevision] = useState(0);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [auth, setAuth] = useState<BilibiliAuthStatus | null>(null);
   const [zhihuAuth, setZhihuAuth] = useState<ZhihuAuthStatus | null>(null);
@@ -228,7 +231,9 @@ export function App() {
   const [autoAnalyzingId, setAutoAnalyzingId] = useState<string | null>(null);
   const [undoState, setUndoState] = useState<{
     eventId: string;
-    item: RecallItemView;
+    itemId: string;
+    item: RecallItemView | undefined;
+    generationId: string | null;
     index: number;
     wasSelected: boolean;
     message: string;
@@ -238,6 +243,8 @@ export function App() {
   const initialLoad = useRef<ReturnType<typeof loadInitialState> | null>(null);
   const syncingRef = useRef(new Set<ContentPlatform>());
   const itemsRef = useRef<RecallItemView[]>([]);
+  const feedGenerationId = useRef<string | null>(null);
+  const feedbackInFlight = useRef(false);
   const lastAutoSyncAt = useRef<number | null>(null);
   const latestSelectedId = useRef<string | null>(null);
 
@@ -305,6 +312,7 @@ export function App() {
     setErrorMessage(null);
     try {
       const feed = await getFeed();
+      feedGenerationId.current = feed.generationId;
       setItems(feed.items);
       setLimitedByCooldown(feed.limitedByCooldown);
       setUndoState(null);
@@ -363,6 +371,7 @@ export function App() {
         xiaohongshu: () => syncXiaohongshuLibrary(background),
       };
       const result = await commands[platform]();
+      setLibraryRevision((value) => value + 1);
       setSyncMessage(`${platformNames[platform]}已读取 ${result.importedCount} 条，${result.warningCount > 0 ? "部分完成" : "同步完成"}`);
       return true;
     } catch (error) {
@@ -708,7 +717,7 @@ export function App() {
     }
   };
 
-  const handleOpen = async (item: RecallItemView) => {
+  const handleOpen = async (item: ContentCardView) => {
     setErrorMessage(null);
     try {
       const result = await openRecallItem(item.id, item.contentUrl);
@@ -723,16 +732,19 @@ export function App() {
     action: FeedbackAction,
     reason?: NegativeFeedbackReason,
   ) => {
-    const previousItems = items;
+    if (feedbackInFlight.current) return;
+    feedbackInFlight.current = true;
+    const generationId = feedGenerationId.current;
     const previousSelectedId = selectedId;
-    const removedItem = items.find((item) => item.id === itemId);
     const removedIndex = items.findIndex((item) => item.id === itemId);
-    if (!removedItem || removedIndex < 0) return;
-    const remaining = items.filter((item) => item.id !== itemId);
+    const removedItem = items[removedIndex];
     setSubmittingId(itemId);
     setErrorMessage(null);
-    setItems(remaining);
-    if (selectedId === itemId) setSelectedId(remaining[0]?.id ?? null);
+    if (removedItem) {
+      const remaining = items.filter((item) => item.id !== itemId);
+      setItems(remaining);
+      if (selectedId === itemId) setSelectedId(remaining[0]?.id ?? null);
+    }
     try {
       const result = await submitFeedback({
         itemId,
@@ -747,38 +759,57 @@ export function App() {
           : action === "outdated"
             ? "已标记为过时"
             : "已标记为掌握";
+      setLibraryRevision((value) => value + 1);
       setUndoState({
         eventId: result.eventId,
+        itemId,
         item: removedItem,
+        generationId,
         index: removedIndex,
         wasSelected: previousSelectedId === itemId,
         message,
       });
     } catch (error) {
-      setItems(previousItems);
-      setSelectedId(previousSelectedId);
+      restoreFeedItem(removedItem, removedIndex, generationId, previousSelectedId === itemId);
       setErrorMessage(error instanceof Error ? error.message : "反馈保存失败");
     } finally {
+      feedbackInFlight.current = false;
       setSubmittingId(null);
     }
   };
 
+  function restoreFeedItem(
+    item: RecallItemView | undefined,
+    index: number,
+    generationId: string | null,
+    wasSelected: boolean,
+  ) {
+    if (!item || generationId !== feedGenerationId.current) return;
+    setItems((current) => {
+      if (current.some((entry) => entry.id === item.id)) return current;
+      const restored = [...current];
+      restored.splice(Math.min(index, restored.length), 0, item);
+      return restored;
+    });
+    if (wasSelected) setSelectedId(item.id);
+  }
+
   const handleUndoFeedback = async () => {
-    if (!undoState) return;
+    if (!undoState || feedbackInFlight.current) return;
+    feedbackInFlight.current = true;
     const pendingUndo = undoState;
+    setSubmittingId(pendingUndo.itemId);
     setErrorMessage(null);
     try {
       await undoFeedback({ eventId: pendingUndo.eventId });
-      setItems((current) => {
-        if (current.some((item) => item.id === pendingUndo.item.id)) return current;
-        const restored = [...current];
-        restored.splice(Math.min(pendingUndo.index, restored.length), 0, pendingUndo.item);
-        return restored;
-      });
-      if (pendingUndo.wasSelected) setSelectedId(pendingUndo.item.id);
+      restoreFeedItem(pendingUndo.item, pendingUndo.index, pendingUndo.generationId, pendingUndo.wasSelected);
+      setLibraryRevision((value) => value + 1);
       setUndoState(null);
     } catch (error) {
       setErrorMessage(error instanceof Error ? error.message : "无法撤销反馈");
+    } finally {
+      feedbackInFlight.current = false;
+      setSubmittingId(null);
     }
   };
 
@@ -835,8 +866,9 @@ export function App() {
           <div><strong>未尽</strong><span>把值得的，再捡回来</span></div>
         </div>
         <nav aria-label="主导航">
-          <button className={page === "feed" ? "active" : undefined} onClick={() => setPage("feed")} type="button">未尽</button>
-          <button className={page === "settings" ? "active" : undefined} onClick={() => setPage("settings")} type="button">设置</button>
+          <button aria-current={page === "feed" ? "page" : undefined} className={page === "feed" ? "active" : undefined} onClick={() => setPage("feed")} type="button">未尽</button>
+          <button aria-current={page === "library" ? "page" : undefined} className={page === "library" ? "active" : undefined} onClick={() => setPage("library")} type="button">收藏库</button>
+          <button aria-current={page === "settings" ? "page" : undefined} className={page === "settings" ? "active" : undefined} onClick={() => setPage("settings")} type="button">设置</button>
         </nav>
         <div className="topbar-status-slot">
           {activityStatus ? (
@@ -879,15 +911,20 @@ export function App() {
             </div>
           </aside>
           <div className="detail-column">
-            <RecallDetailPanel detail={detail?.itemId === selectedId ? detail : null} isAnalyzing={autoAnalyzingId === selectedId} isLoading={isDetailLoading} isSubmitting={submittingId === selectedId} item={selectedItem} onFeedback={handleFeedback} onOpen={(item) => void handleOpen(item)} />
+            <RecallDetailPanel detail={detail?.itemId === selectedId ? detail : null} isAnalyzing={autoAnalyzingId === selectedId} isLoading={isDetailLoading} isSubmitting={submittingId !== null} item={selectedItem} onFeedback={handleFeedback} onOpen={(item) => void handleOpen(item)} />
           </div>
         </section>
+      ) : null}
+
+      {page === "library" ? (
+        <LibraryPage onFeedback={(itemId, action, reason) => void handleFeedback(itemId, action, reason)}
+          revision={libraryRevision} submitting={submittingId !== null} />
       ) : null}
 
       {undoState ? (
         <div className="undo-toast" role="status">
           <span>{undoState.message}</span>
-          <button onClick={() => void handleUndoFeedback()} type="button">撤销</button>
+          <button disabled={submittingId !== null} onClick={() => void handleUndoFeedback()} type="button">撤销</button>
           <button aria-label="关闭撤销提示" onClick={() => setUndoState(null)} type="button">×</button>
         </div>
       ) : null}

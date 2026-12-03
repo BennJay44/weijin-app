@@ -26,10 +26,9 @@ export type NegativeFeedbackReason =
   | "format"
   | "creator";
 
-export type RecallItemView = {
+export type ContentCardView = {
   id: string;
   platform: ContentPlatform;
-  externalId: string;
   title: string;
   creator: string;
   coverUrl: string | null;
@@ -37,12 +36,48 @@ export type RecallItemView = {
   progressRatio: number;
   summary: string | null;
   tags: string[];
-  sources: string[];
-  pool: CandidatePool;
   reason: string;
   analysisQuality: AnalysisQuality;
   contentUrl: string;
 };
+
+export type RecallItemView = ContentCardView & {
+  externalId: string;
+  sources: string[];
+  pool: CandidatePool;
+};
+
+export type ConsumptionState = "pending" | "mastered" | "outdated" | "not_interested";
+
+export type LibraryStatusFilter = ConsumptionState | "deferred" | "unavailable";
+
+export type LibraryFolderKey = {
+  platform: ContentPlatform;
+  sourceType: "watch_later" | "favourite";
+  remoteSourceId: string;
+};
+
+export type LibraryFolderView = { key: LibraryFolderKey; name: string };
+
+export type LibraryCursor = { savedAt: string; itemId: string };
+
+export type LibraryQuery = {
+  query: string;
+  platform?: ContentPlatform;
+  folder?: LibraryFolderKey;
+  status?: LibraryStatusFilter;
+  savedWithinDays?: number;
+  cursor?: LibraryCursor;
+};
+
+export type LibraryItemView = Omit<ContentCardView, "reason"> & {
+  state: ConsumptionState;
+  savedAt: string;
+  deferredUntil: string | null;
+  unavailable: boolean;
+};
+
+export type LibraryPageView = { items: LibraryItemView[]; nextCursor: LibraryCursor | null };
 
 export type FeedView = {
   generationId: string;
@@ -70,7 +105,7 @@ export type FeedbackInput = {
 export type FeedbackView = {
   eventId: string;
   itemId: string;
-  state: "pending" | "mastered" | "outdated" | "not_interested";
+  state: ConsumptionState;
   deferredUntil: string | null;
 };
 

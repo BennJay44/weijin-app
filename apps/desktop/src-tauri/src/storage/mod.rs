@@ -1,4 +1,5 @@
 mod analysis;
+mod collection;
 mod jobs;
 mod repository;
 mod sync_history;

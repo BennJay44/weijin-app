@@ -1,10 +1,15 @@
 mod analysis;
+mod collection;
 mod feed;
 mod library;
 mod records;
 mod sync;
 
 pub use analysis::{AiProviderSettings, AnalysisCandidate, CURRENT_ANALYSIS_VERSION};
+pub use collection::{
+    ItemOpenOrigin, LibraryCursor, LibraryFolderKey, LibraryFolderView, LibraryItemView,
+    LibraryPageView, LibraryQuery, LibraryStatusFilter,
+};
 pub use feed::{
     AnalysisQuality, AnalysisSourceKind, CandidatePool, FeedView, FeedbackView, InterestDimension,
     InterestProfileSeed, InterestSignal, RecallDetailView, RecallItemView,

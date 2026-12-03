@@ -11,6 +11,9 @@ import type {
   FeedView,
   FeedbackInput,
   FeedbackView,
+  LibraryFolderView,
+  LibraryPageView,
+  LibraryQuery,
   QrLoginView,
   QrPollView,
   RecallDetailView,
@@ -67,6 +70,18 @@ export async function getFeed(): Promise<FeedView> {
   } catch (error) {
     throw normalizeCommandError(error);
   }
+}
+
+export async function searchLibrary(input: LibraryQuery): Promise<LibraryPageView> {
+  try {
+    return await invoke<LibraryPageView>("search_library", { input });
+  } catch (error) {
+    throw normalizeCommandError(error);
+  }
+}
+
+export function listLibraryFolders(): Promise<LibraryFolderView[]> {
+  return invokeSafely("list_library_folders");
 }
 
 export async function getRecallDetail(itemId: string): Promise<RecallDetailView> {
@@ -292,16 +307,25 @@ export async function openContentUrl(url: string): Promise<void> {
   }
 }
 
-export async function openRecallItem(
-  itemId: string,
+async function openAndRecord(
   url: string,
+  record: () => Promise<void>,
 ): Promise<{ recorded: boolean }> {
   await openContentUrl(url);
 
   try {
-    await recordItemOpen(itemId);
+    await record();
     return { recorded: true };
   } catch {
     return { recorded: false };
   }
+}
+
+
+export function openRecallItem(itemId: string, url: string): Promise<{ recorded: boolean }> {
+  return openAndRecord(url, () => recordItemOpen(itemId));
+}
+
+export function openLibraryItem(itemId: string, url: string): Promise<{ recorded: boolean }> {
+  return openAndRecord(url, () => invoke("record_library_item_open", { itemId }));
 }

@@ -1298,3 +1298,69 @@ nav button.active {
 .source-sync-result p {
   margin: 0;
 }
+
+.library-controls {
+  display: grid;
+  gap: 10px;
+  padding: 0 16px 12px;
+}
+
+.library-controls .feed-heading {
+  padding: 14px 0 0;
+}
+
+.library-search-form,
+.library-filters {
+  display: grid;
+  gap: 8px;
+}
+
+.library-search-form {
+  grid-template-columns: minmax(0, 1fr) auto;
+}
+
+.library-filters {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+.library-filters label {
+  min-width: 0;
+  display: grid;
+  gap: 4px;
+  color: var(--ink-soft);
+  font-size: 11px;
+}
+
+.library-controls input,
+.library-controls select {
+  width: 100%;
+  min-width: 0;
+  min-height: 34px;
+  padding: 6px 8px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--paper);
+  color: var(--ink);
+  font: inherit;
+}
+
+.library-controls input {
+  font-size: 13px;
+}
+
+.library-pagination {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 16px;
+  border-top: 1px solid var(--line);
+  color: var(--ink-soft);
+  font-size: 11px;
+}
+
+.library-warning {
+  margin: 8px 0;
+  color: var(--accent-deep);
+  font-size: 12px;
+}
