@@ -217,7 +217,7 @@ impl Snapshot {
                     || !columns
                         .iter()
                         .zip(row)
-                        .all(|(column, value)| valid_value(column, value))
+                        .all(|(column, value)| valid_value(table.name, column, value))
                 {
                     return Err(BackupError::Invalid);
                 }
@@ -231,7 +231,7 @@ fn digest(data: &str) -> String {
     format!("{:x}", Sha256::digest(data.as_bytes()))
 }
 
-fn valid_value(column: &str, value: &Value) -> bool {
+fn valid_value(table_name: &str, column: &str, value: &Value) -> bool {
     if value.is_null() {
         return true; // NOT NULL and foreign-key constraints are checked in SQLite.
     }
@@ -256,6 +256,11 @@ fn valid_value(column: &str, value: &Value) -> bool {
             .as_str()
             .and_then(ContentPlatform::from_db_value)
             .is_some(),
+        // Exposures store the label from the algorithm that generated them.
+        // Only current daily batch members are decoded as CandidatePool.
+        "candidate_pool" if table_name == "recommendation_exposures" => value
+            .as_str()
+            .is_some_and(|label| !label.trim().is_empty() && !label.contains('\0')),
         "candidate_pool" => value
             .as_str()
             .and_then(crate::domain::CandidatePool::from_db_value)
@@ -645,6 +650,17 @@ mod tests {
         .execute(&legacy)
         .await
         .unwrap();
+        sqlx::raw_sql(
+            "INSERT INTO recommendation_generations (id,algorithm_version,generated_at)
+             VALUES ('old-generation','recall-v1','2026-12-01T10:00:00Z');
+             INSERT INTO recommendation_exposures
+                 (id,generation_id,entry_id,candidate_pool,reason_code,position,shown_at)
+             VALUES ('old-exposure','old-generation','entry-real','watch_later_unfinished',
+                 'watch_later_unfinished',0,'2026-12-01T10:00:00Z');",
+        )
+        .execute(&legacy)
+        .await
+        .unwrap();
         legacy.close().await;
 
         let upgraded = Database::connect(&path).await.unwrap();
@@ -663,6 +679,12 @@ mod tests {
             ("pending", "2026-12-10T10:00:00Z")
         );
         assert_eq!(new.backup_snapshot().await.unwrap().summary().feedback, 1);
+        let exposure_label: String =
+            sqlx::query_scalar("SELECT candidate_pool FROM recommendation_exposures")
+                .fetch_one(&new.pool)
+                .await
+                .unwrap();
+        assert_eq!(exposure_label, "watch_later_unfinished");
         upgraded.close_for_backup().await;
         std::fs::remove_file(path).unwrap();
     }

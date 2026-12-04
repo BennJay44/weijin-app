@@ -242,9 +242,9 @@ mod tests {
     use uuid::Uuid;
 
     use crate::{
-        domain::ItemOpenOrigin,
+        domain::{ImportedContent, ItemOpenOrigin, SourceSnapshot},
         services::FeedService,
-        storage::{Database, MIGRATOR},
+        storage::{Database, MIGRATOR, SyncRepository},
     };
 
     use super::*;
@@ -427,11 +427,34 @@ mod tests {
                 .is_empty()
         );
         assert_eq!(ids(&database.pool, &input("SQLite")).await, ["e1"]);
-        sqlx::query("UPDATE videos SET title = '新版标题替换' WHERE id = 'v1'")
-            .execute(&database.pool)
+        database
+            .repository()
+            .reconcile_source_snapshot(SourceSnapshot {
+                is_complete: true,
+                platform: ContentPlatform::Bilibili,
+                source_type: SourceType::Favourite,
+                remote_source_id: "1".to_owned(),
+                source_name: "技术".to_owned(),
+                observed_at: now(),
+                items: vec![ImportedContent {
+                    platform: ContentPlatform::Bilibili,
+                    external_id: "BVTest1".to_owned(),
+                    canonical_url: "https://www.bilibili.com/video/BVTest1".to_owned(),
+                    title: "新版标题替换".to_owned(),
+                    creator: "阿森实验室".to_owned(),
+                    cover_url: None,
+                    duration_seconds: 700,
+                    description: String::new(),
+                    platform_tags: Vec::new(),
+                    saved_at: now(),
+                    progress_seconds: 0,
+                    progress_ratio: 0.0,
+                }],
+            })
             .await
             .unwrap();
         assert!(ids(&database.pool, &input("SQLite")).await.is_empty());
+        assert_eq!(ids(&database.pool, &input("标题替换")).await, ["e1"]);
 
         let mut transaction = database.pool.begin().await.unwrap();
         sqlx::raw_sql(
