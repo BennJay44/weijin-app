@@ -8,6 +8,7 @@ mod sync_history;
 use std::path::Path;
 
 use chrono::{Duration, Utc};
+use serde::Serialize;
 use sqlx::{SqlitePool, migrate::Migrator, sqlite::SqlitePoolOptions};
 
 pub use analysis::{
@@ -26,6 +27,14 @@ static MIGRATOR: Migrator = sqlx::migrate!("./migrations");
 #[derive(Clone)]
 pub struct Database {
     pool: SqlitePool,
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum LibrarySetup {
+    Empty,
+    Demo,
+    Ready,
 }
 
 impl Database {
@@ -69,11 +78,27 @@ impl Database {
         SqliteAnalysisJobRepository::new(self.pool.clone())
     }
 
+    pub(crate) async fn library_setup(&self) -> Result<LibrarySetup, StorageError> {
+        let (real, demo) = sqlx::query_as::<_, (bool, bool)>(
+            "SELECT EXISTS (SELECT 1 FROM videos WHERE is_demo = 0),
+                    EXISTS (SELECT 1 FROM videos WHERE is_demo = 1)",
+        )
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(match (real, demo) {
+            (true, _) => LibrarySetup::Ready,
+            (false, true) => LibrarySetup::Demo,
+            _ => LibrarySetup::Empty,
+        })
+    }
+
     pub async fn seed_demo_data(&self) -> Result<(), StorageError> {
-        let video_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM videos")
-            .fetch_one(&self.pool)
+        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let has_content: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM videos)")
+            .fetch_one(&mut *transaction)
             .await?;
-        if video_count > 0 {
+        if has_content {
+            transaction.commit().await?;
             return Ok(());
         }
 
@@ -153,7 +178,6 @@ impl Database {
             },
         ];
 
-        let mut transaction = self.pool.begin().await?;
         for fixture in fixtures {
             let saved_at = now - Duration::days(fixture.days_ago);
             let timestamp = now.to_rfc3339();
@@ -165,8 +189,8 @@ impl Database {
                 INSERT OR IGNORE INTO videos (
                     id, bvid, platform, external_id, canonical_url,
                     title, creator, duration_seconds, description,
-                    platform_tags_json, availability, created_at, updated_at
-                ) VALUES (?, ?, 'bilibili', ?, ?, ?, ?, ?, '', ?, 'available', ?, ?)
+                    platform_tags_json, availability, created_at, updated_at, is_demo
+                ) VALUES (?, ?, 'bilibili', ?, ?, ?, ?, ?, '', ?, 'available', ?, ?, 1)
                 "#,
             )
             .bind(fixture.video_id)
@@ -271,6 +295,124 @@ struct DemoFixture<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn fresh_library_explicitly_enters_demo_and_sync_keeps_real_content() {
+        use crate::domain::{ContentPlatform, ImportedContent, SourceSnapshot, SourceType};
+
+        let database = Database::in_memory().await.unwrap();
+        assert_eq!(database.library_setup().await.unwrap(), LibrarySetup::Empty);
+        database.seed_demo_data().await.unwrap();
+        assert_eq!(database.library_setup().await.unwrap(), LibrarySetup::Demo);
+        let analysis = database.analysis_repository();
+        assert!(
+            analysis
+                .list_analysis_candidates(10)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(matches!(
+            analysis.get_analysis_candidate("entry-watch-later").await,
+            Err(StorageError::NotFound)
+        ));
+        assert_eq!(
+            database
+                .analysis_job_repository()
+                .enqueue_incomplete(Utc::now())
+                .await
+                .unwrap(),
+            0
+        );
+
+        let repository = database.repository();
+        repository.remove_demo_data().await.unwrap();
+        assert_eq!(database.library_setup().await.unwrap(), LibrarySetup::Empty);
+
+        database.seed_demo_data().await.unwrap();
+        let now = Utc::now();
+        repository
+            .reconcile_source_snapshot(SourceSnapshot {
+                is_complete: true,
+                platform: ContentPlatform::Zhihu,
+                source_type: SourceType::Favourite,
+                remote_source_id: "real".to_owned(),
+                source_name: "真实".to_owned(),
+                observed_at: now,
+                items: vec![ImportedContent {
+                    platform: ContentPlatform::Zhihu,
+                    external_id: "article:42".to_owned(),
+                    canonical_url: "https://zhuanlan.zhihu.com/p/42".to_owned(),
+                    title: "真实收藏".to_owned(),
+                    creator: "本地测试".to_owned(),
+                    cover_url: None,
+                    duration_seconds: 0,
+                    description: String::new(),
+                    platform_tags: vec![],
+                    saved_at: now,
+                    progress_seconds: 0,
+                    progress_ratio: 0.0,
+                }],
+            })
+            .await
+            .unwrap();
+        repository.remove_demo_data().await.unwrap();
+        database.seed_demo_data().await.unwrap();
+        let ids = sqlx::query_scalar::<_, String>("SELECT title FROM videos")
+            .fetch_all(&database.pool)
+            .await
+            .unwrap();
+        assert_eq!(ids, ["真实收藏"]);
+        assert_eq!(database.library_setup().await.unwrap(), LibrarySetup::Ready);
+    }
+
+    #[tokio::test]
+    async fn upgrade_preserves_explicit_legacy_consent_and_marks_sample_rows() {
+        let path =
+            std::env::temp_dir().join(format!("weijin-pilot-upgrade-{}.db", uuid::Uuid::new_v4()));
+        let options = sqlx::sqlite::SqliteConnectOptions::new()
+            .filename(&path)
+            .create_if_missing(true)
+            .foreign_keys(true);
+        let old = SqlitePoolOptions::new()
+            .connect_with(options)
+            .await
+            .unwrap();
+        MIGRATOR.run_to(8, &old).await.unwrap();
+        sqlx::raw_sql(
+            r#"
+            INSERT INTO ai_settings (id,provider,base_url,model,keychain_account,enabled,updated_at)
+            VALUES (1,'deepseek','https://example.invalid','test','local',1,'now');
+            INSERT INTO videos (id,bvid,title,creator,duration_seconds,created_at,updated_at)
+            VALUES ('video-watch-later','fixture','示例','测试',0,'now','now'),
+                   ('real-video','real','真实','测试',0,'now','now');
+        "#,
+        )
+        .execute(&old)
+        .await
+        .unwrap();
+        old.close().await;
+
+        let opened = Database::connect(&path).await.unwrap();
+        let settings = opened
+            .analysis_repository()
+            .get_ai_settings()
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(settings.consent_granted && settings.enabled);
+        assert_eq!(opened.library_setup().await.unwrap(), LibrarySetup::Ready);
+        opened.repository().remove_demo_data().await.unwrap();
+        assert_eq!(
+            sqlx::query_scalar::<_, String>("SELECT id FROM videos")
+                .fetch_all(&opened.pool)
+                .await
+                .unwrap(),
+            ["real-video"]
+        );
+        opened.pool.close().await;
+        std::fs::remove_file(path).unwrap();
+    }
 
     #[tokio::test]
     async fn demo_seed_is_idempotent_and_keeps_memberships_unique() {

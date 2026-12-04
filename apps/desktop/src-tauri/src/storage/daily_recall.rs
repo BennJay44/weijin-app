@@ -367,8 +367,14 @@ mod tests {
             .unwrap();
         MIGRATOR.run_to(7, &old).await.unwrap();
         let database = Database { pool: old };
-        database.seed_demo_data().await.unwrap();
         sqlx::raw_sql(r#"
+            INSERT INTO videos (id,bvid,title,creator,duration_seconds,external_id,canonical_url,created_at,updated_at)
+            VALUES
+                ('video-watch-later','sample1','示例一','演示',1,'sample1','https://www.bilibili.com/video/sample1','now','now'),
+                ('video-favourite','sample2','示例二','演示',1,'sample2','https://www.bilibili.com/video/sample2','now','now');
+            INSERT INTO library_entries (id,video_id,first_saved_at,last_saved_at,last_upstream_seen_at,created_at,updated_at)
+            VALUES ('entry-watch-later','video-watch-later','now','now','now','now','now'),
+                   ('entry-favourite','video-favourite','now','now','now','now','now');
             INSERT INTO recommendation_generations (id, algorithm_version, generated_at)
             VALUES ('old-g', 'old', '2026-12-01T00:00:00+00:00');
             INSERT INTO recommendation_exposures

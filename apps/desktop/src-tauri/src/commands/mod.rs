@@ -14,11 +14,11 @@ use crate::{
     services::{
         AiSettingsView, AnalysisBatchView, AnalysisCardUpdateView, AnalysisQueueStatusView,
         AnalysisService, AnalysisServiceError, AuthStatusView, BilibiliService,
-        BilibiliServiceError, DouyinService, DouyinServiceError, FeedService, QrLoginView,
-        QrPollView, SaveCloudAiSettings, ServiceError, SyncSummaryView, XiaohongshuService,
-        XiaohongshuServiceError, ZhihuService, ZhihuServiceError,
+        BilibiliServiceError, CloudAiAction, DouyinService, DouyinServiceError, FeedService,
+        QrLoginView, QrPollView, SaveCloudAiSettings, ServiceError, SyncSummaryView,
+        XiaohongshuService, XiaohongshuServiceError, ZhihuService, ZhihuServiceError,
     },
-    storage::{SyncHistory, SyncStatusView},
+    storage::{Database, LibrarySetup, SyncRepository, SyncStatusView},
     xiaohongshu::{
         XhsDomNote, begin_collection_scan_script, collection_result_script,
         navigate_to_profile_script, normalize_dom_notes, scan_and_scroll_script,
@@ -34,6 +34,7 @@ pub struct AppState {
     xiaohongshu: Arc<XiaohongshuService>,
     analysis: Arc<AnalysisService>,
     sync: sync::SyncCoordinator,
+    database: Database,
 }
 
 impl AppState {
@@ -44,7 +45,7 @@ impl AppState {
         douyin: Arc<DouyinService>,
         xiaohongshu: Arc<XiaohongshuService>,
         analysis: Arc<AnalysisService>,
-        sync_history: SyncHistory,
+        database: Database,
     ) -> Self {
         Self {
             feed,
@@ -53,7 +54,8 @@ impl AppState {
             douyin,
             xiaohongshu,
             analysis,
-            sync: sync::SyncCoordinator::new(sync_history),
+            sync: sync::SyncCoordinator::new(database.sync_history()),
+            database,
         }
     }
 }
@@ -171,6 +173,11 @@ impl CommandError {
             AnalysisServiceError::NotConfigured => (
                 "ai_not_configured",
                 "请先在设置中保存 AI API Key".to_owned(),
+            ),
+            AnalysisServiceError::Paused => ("ai_paused", "AI 整理已暂停".to_owned()),
+            AnalysisServiceError::SettingsChanged => (
+                "ai_settings_changed",
+                "AI 整理设置已变更，可以重新开始".to_owned(),
             ),
             AnalysisServiceError::PrivacyConsentRequired => (
                 "privacy_consent_required",
@@ -999,6 +1006,52 @@ pub fn disconnect_xiaohongshu(state: State<'_, AppState>) -> Result<(), CommandE
         .xiaohongshu
         .disconnect()
         .map_err(CommandError::from_xiaohongshu)
+}
+
+#[tauri::command]
+pub async fn get_library_setup(state: State<'_, AppState>) -> Result<LibrarySetup, CommandError> {
+    state
+        .database
+        .library_setup()
+        .await
+        .map_err(|error| CommandError::from_service(error.into()))
+}
+
+#[tauri::command]
+pub async fn set_demo_mode(
+    state: State<'_, AppState>,
+    enabled: bool,
+) -> Result<LibrarySetup, CommandError> {
+    let result = if enabled {
+        state.database.seed_demo_data().await
+    } else {
+        state.database.repository().remove_demo_data().await
+    };
+    result.map_err(|error| CommandError::from_service(error.into()))?;
+    get_library_setup(state).await
+}
+
+#[tauri::command]
+pub async fn set_cloud_ai_mode(
+    state: State<'_, AppState>,
+    action: CloudAiAction,
+) -> Result<AiSettingsView, CommandError> {
+    state
+        .analysis
+        .set_cloud_mode(action)
+        .await
+        .map_err(CommandError::from_analysis)
+}
+
+#[tauri::command]
+pub async fn retry_failed_ai_jobs(
+    state: State<'_, AppState>,
+) -> Result<AnalysisQueueStatusView, CommandError> {
+    state
+        .analysis
+        .retry_failed_jobs()
+        .await
+        .map_err(CommandError::from_analysis)
 }
 
 #[tauri::command]

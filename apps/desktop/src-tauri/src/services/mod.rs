@@ -7,7 +7,7 @@ mod zhihu;
 
 pub use analysis::{
     AiSettingsView, AnalysisBatchView, AnalysisCardUpdateView, AnalysisQueueStatusView,
-    AnalysisService, AnalysisServiceError, SaveCloudAiSettings,
+    AnalysisService, AnalysisServiceError, CloudAiAction, SaveCloudAiSettings,
 };
 pub use bilibili::{
     AuthStatusView, BilibiliService, BilibiliServiceError, QrLoginView, QrPollView, SyncSummaryView,

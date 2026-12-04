@@ -26,6 +26,7 @@ import {
   getBilibiliAuthStatus,
   getDouyinAuthStatus,
   getFeed,
+  getLibrarySetup,
   getRecallDetail,
   getSyncStatuses,
   getXiaohongshuAuthStatus,
@@ -34,6 +35,9 @@ import {
   pollBilibiliQrLogin,
   prioritizeAnalysisItems,
   rotateFeed,
+  retryFailedAiJobs,
+  setCloudAiMode,
+  setDemoMode,
   saveCloudAiSettings,
   startBilibiliQrLogin,
   startDouyinLogin,
@@ -53,6 +57,8 @@ import type {
   BilibiliAuthStatus,
   ContentCardView,
   ContentPlatform,
+  CloudAiAction,
+  LibrarySetup,
   DouyinAuthStatus,
   FeedbackAction,
   NegativeFeedbackReason,
@@ -208,6 +214,8 @@ function mayAutoSync(connected: boolean, status: SyncStatusView | undefined): bo
 }
 
 export function App() {
+  const [librarySetup, setLibrarySetup] = useState<LibrarySetup | null>(null);
+  const [demoPending, setDemoPending] = useState(false);
   const [page, setPage] = useState<"feed" | "library" | "settings">("feed");
   const [items, setItems] = useState<RecallItemView[]>([]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
@@ -235,6 +243,7 @@ export function App() {
   const [syncMessage, setSyncMessage] = useState<string | null>(null);
   const [aiSettings, setAiSettings] = useState<AiSettingsView | null>(null);
   const [isSavingAi, setIsSavingAi] = useState(false);
+  const [aiAction, setAiAction] = useState<CloudAiAction | "retry" | null>(null);
   const [isAnalyzing, setIsAnalyzing] = useState(false);
   const [analysisMessage, setAnalysisMessage] = useState<string | null>(null);
   const [queueStatus, setQueueStatus] = useState<AnalysisQueueStatusView | null>(null);
@@ -325,7 +334,11 @@ export function App() {
     setErrorMessage(null);
     const pending = (async () => {
       try {
-        const feed = await (replace ? rotateFeed() : getFeed());
+        const [feed, setup] = await Promise.all([
+          replace ? rotateFeed() : getFeed(),
+          getLibrarySetup().catch(() => null),
+        ]);
+        if (setup) setLibrarySetup(setup);
         const generationId = feed.savedBatch ? feed.generationId : null;
         if (feedGenerationId.current !== generationId) {
           setUndoState(null);
@@ -396,6 +409,22 @@ export function App() {
       window.clearInterval(timer);
     };
   }, [aiSettings?.enabled, mergeAnalysisUpdates, page, visibleItemIds]);
+
+  useEffect(() => {
+    if (page !== "settings") return;
+    let active = true;
+    const readQueue = () => {
+      void getAnalysisQueueStatus()
+        .then((status) => { if (active) setQueueStatus(status); })
+        .catch(() => { /* 设置仍可操作，显式重试会返回结果。 */ });
+    };
+    readQueue();
+    const timer = aiSettings?.enabled ? window.setInterval(readQueue, 12_000) : undefined;
+    return () => {
+      active = false;
+      if (timer !== undefined) window.clearInterval(timer);
+    };
+  }, [aiSettings?.enabled, page]);
 
   const syncPlatform = useCallback(async (platform: ContentPlatform, background = false) => {
     const pending = syncingRef.current;
@@ -545,12 +574,15 @@ export function App() {
     if (
       !selectedId ||
       detail?.itemId !== selectedId ||
+      librarySetup === "demo" ||
+      detail?.sourceKind === "fixture" ||
       !aiSettings?.enabled ||
       autoAnalyzingId !== null ||
       autoAnalysisAttempted.current.has(selectedId)
     ) {
       return;
     }
+    if (detail.sourceKind === "metadata" && selectedItem?.platform !== "bilibili") return;
     const needsCompletion =
       detail.analysisQuality !== "full" ||
       detail.keyPoints.length < 3 ||
@@ -563,7 +595,7 @@ export function App() {
     setAnalysisMessage(
       selectedItem?.platform === "bilibili"
         ? "正在为当前视频查找字幕并补全系统总结…"
-        : "正在根据当前内容的标题与摘要补全系统总结…",
+        : "正在根据标题、简介和标签整理内容线索…",
     );
     void analyzeRecallItem(itemId)
       .then(async (result) => {
@@ -579,9 +611,9 @@ export function App() {
           setAnalysisMessage(null);
           setErrorMessage("AI 返回的内容未通过来源与证据校验，已保留现有结果。可稍后重新选择该内容重试。");
         } else if (result.queuedCount > 0) {
-          setAnalysisMessage("已请求 B 站生成站内总结；当前先基于简介完成整理，稍后会自动尝试升级。");
+          setAnalysisMessage("已请求 B 站生成站内总结，本次整理依据可在详情中查看。");
         } else if (result.analyzedCount > 0) {
-          setAnalysisMessage("当前内容的系统总结已补全。");
+          setAnalysisMessage(refreshed.sourceKind === "metadata" ? "已生成内容线索。" : "当前内容的系统总结已补全。");
         } else {
           setAnalysisMessage("当前内容已经是最新整理结果。");
         }
@@ -593,7 +625,7 @@ export function App() {
         setAnalysisMessage(null);
       })
       .finally(() => setAutoAnalyzingId(null));
-  }, [aiSettings?.enabled, autoAnalyzingId, detail, mergeAnalysisUpdates, selectedId, selectedItem?.platform]);
+  }, [aiSettings?.enabled, autoAnalyzingId, detail, librarySetup, mergeAnalysisUpdates, selectedId, selectedItem?.platform]);
 
   useEffect(() => {
     if (!qrLogin) return;
@@ -863,6 +895,44 @@ export function App() {
     }
   };
 
+  async function handleDemoChange(enabled: boolean) {
+    setDemoPending(true);
+    setErrorMessage(null);
+    try {
+      setLibrarySetup(await setDemoMode(enabled));
+      setLibraryRevision((value) => value + 1);
+      await loadFeed();
+    } catch (error) {
+      setErrorMessage(error instanceof Error ? error.message : "无法切换示例");
+    } finally {
+      setDemoPending(false);
+    }
+  }
+
+  async function handleAiAction(action: CloudAiAction | "retry") {
+    setAiAction(action);
+    setErrorMessage(null);
+    try {
+      if (action === "retry") {
+        const status = await retryFailedAiJobs();
+        setQueueStatus(status);
+        setAnalysisMessage(aiSettings?.enabled ? "失败任务已重新排队。" : "失败任务已重新排队，恢复整理后会继续。");
+      } else {
+        setAiSettings(await setCloudAiMode(action));
+        autoAnalysisAttempted.current.clear();
+        setAnalysisMessage({
+          pause: "已暂停 AI 整理。",
+          resume: "已恢复 AI 整理。",
+          revoke: "已撤回云端授权，暂停新的内容发送。",
+        }[action]);
+      }
+    } catch (error) {
+      setErrorMessage(error instanceof Error ? error.message : "无法更新 AI 整理");
+    } finally {
+      setAiAction(null);
+    }
+  }
+
   const handleSaveAiSettings = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     const form = event.currentTarget;
@@ -882,6 +952,8 @@ export function App() {
       autoAnalysisAttempted.current.clear();
       const secretInput = form.elements.namedItem("apiKey");
       if (secretInput instanceof HTMLInputElement) secretInput.value = "";
+      const consentInput = form.elements.namedItem("privacyConsent");
+      if (consentInput instanceof HTMLInputElement) consentInput.checked = false;
       setAnalysisMessage("配置已保存，API Key 只存在本机应用数据目录中。");
     } catch (error) {
       setErrorMessage(error instanceof Error ? error.message : "AI 配置保存失败");
@@ -907,6 +979,10 @@ export function App() {
       setIsAnalyzing(false);
     }
   };
+
+  const aiMode = !aiSettings?.configured ? "未配置" : !aiSettings.consentGranted ? "授权已撤回"
+    : aiSettings.enabled ? "正在运行" : "已暂停";
+  const aiControlsBusy = isSavingAi || aiAction !== null;
 
   return (
     <main className="app-shell">
@@ -939,6 +1015,14 @@ export function App() {
 
       {errorMessage ? <div className="error-banner" role="alert"><span>{errorMessage}</span><button onClick={() => setErrorMessage(null)} type="button">关闭</button></div> : null}
 
+      {librarySetup === "demo" ? (
+        <div className="demo-banner" role="status">
+          <span>正在体验本地示例</span>
+          <button className="text-button" onClick={() => setPage("settings")} type="button">连接平台</button>
+          <button className="text-button" disabled={demoPending} onClick={() => void handleDemoChange(false)} type="button">结束示例</button>
+        </div>
+      ) : null}
+
       {page === "feed" ? (
         <section className="recall-workspace" aria-label="推荐动态">
           <aside className="feed-column" aria-busy={isLoading}>
@@ -953,7 +1037,25 @@ export function App() {
             </div>
             <div className="feed-list" ref={feedListRef}>
               {isLoading && items.length === 0 ? <p className="empty-state">正在拾回一批内容…</p> : null}
-              {!isLoading && items.length === 0 ? <div className="empty-state"><h2>{savedGenerationId ? "本批暂无待处理内容" : "暂时没有可拾回的内容"}</h2><p>{savedGenerationId ? "可以换一批继续拾回。" : syncingPlatforms.length > 0 ? "正在同步收藏，完成后会再试一次。" : anySourceConnected ? "可以去设置查看各平台同步结果。" : "先到设置中连接一个内容来源。"}</p></div> : null}
+              {!isLoading && items.length === 0 ? (
+                librarySetup === "empty" && !anySourceConnected ? (
+                  <div className="empty-state library-welcome">
+                    <h2>从你的收藏开始</h2>
+                    <p>连接一个平台，或先用本地示例试试拾回。</p>
+                    <div className="settings-actions">
+                      <button className="primary-button" onClick={() => setPage("settings")} type="button">连接平台</button>
+                      <button className="secondary-button" disabled={demoPending} onClick={() => void handleDemoChange(true)} type="button">
+                        {demoPending ? "正在准备…" : "体验示例"}
+                      </button>
+                    </div>
+                  </div>
+                ) : (
+                  <div className="empty-state">
+                    <h2>{savedGenerationId ? "本批暂无待处理内容" : "暂时没有可拾回的内容"}</h2>
+                    <p>{savedGenerationId ? "可以换一批继续拾回。" : syncingPlatforms.length > 0 ? "正在同步收藏，完成后会再试一次。" : anySourceConnected ? "可以去设置查看各平台同步结果。" : "先到设置中连接一个内容来源。"}</p>
+                  </div>
+                )
+              ) : null}
               {items.map((item) => <RecallCard isSelected={item.id === selectedId} item={item} key={item.id} onSelect={setSelectedId} openedInBatch={item.openedInBatch} />)}
               {!isLoading && limitedByCooldown ? (
                 <p className="cooldown-note">优先遵守 5 天未操作、20 天已打开冷却；候选不足时会从较久未出现的内容中温和补足。</p>
@@ -961,14 +1063,14 @@ export function App() {
             </div>
           </aside>
           <div className="detail-column">
-            <RecallDetailPanel detail={detail?.itemId === selectedId ? detail : null} isAnalyzing={autoAnalyzingId === selectedId} isLoading={isDetailLoading} isSubmitting={submittingId !== null} item={selectedItem} onFeedback={(id, action, reason, days) => void handleFeedback(id, action, reason, days, savedGenerationId ?? undefined)}
+            <RecallDetailPanel demo={librarySetup === "demo"} detail={detail?.itemId === selectedId ? detail : null} isAnalyzing={autoAnalyzingId === selectedId} isLoading={isDetailLoading} isSubmitting={submittingId !== null} item={selectedItem} onFeedback={(id, action, reason, days) => void handleFeedback(id, action, reason, days, savedGenerationId ?? undefined)}
               onOpen={(item) => void handleOpen(item, savedGenerationId)} />
           </div>
         </section>
       ) : null}
 
       {page === "library" ? (
-        <LibraryPage onFeedback={(itemId, action, reason, days) => void handleFeedback(itemId, action, reason, days)}
+        <LibraryPage demo={librarySetup === "demo"} onFeedback={(itemId, action, reason, days) => void handleFeedback(itemId, action, reason, days)}
           revision={libraryRevision} submitting={submittingId !== null} />
       ) : null}
 
@@ -1054,23 +1156,45 @@ export function App() {
 
             <section className="settings-section" aria-labelledby="ai-title">
               <div className="settings-section-heading">
-                <div><h2 id="ai-title">AI 整理</h2><p>为收藏生成摘要、要点与观看价值。</p></div>
+                <div><h2 id="ai-title">AI 整理</h2><p>根据可用来源生成摘要或内容线索。</p></div>
                 <span className={`settings-chip${aiSettings?.configured ? " connected" : ""}`}>
-                  {aiSettings?.configured ? aiSettings.model : "未配置"}
+                  {aiMode}
                 </span>
               </div>
-              <form className="settings-card ai-card" key={`${aiSettings?.baseUrl ?? "default"}:${aiSettings?.model ?? "default"}`} onSubmit={(event) => void handleSaveAiSettings(event)}>
+              <form className="settings-card ai-card" aria-busy={aiControlsBusy} key={`${aiSettings?.baseUrl ?? "default"}:${aiSettings?.model ?? "default"}:${aiSettings?.consentGranted ?? false}`} onSubmit={(event) => void handleSaveAiSettings(event)}>
                 <div className="settings-field-grid">
                   <label><span>服务地址</span><input defaultValue={aiSettings?.baseUrl ?? "https://api.deepseek.com"} name="baseUrl" required type="url" /></label>
                   <label><span>模型</span><input defaultValue={aiSettings?.model ?? "deepseek-v4-flash"} name="model" required type="text" /></label>
                 </div>
                 <label><span>API Key</span><input autoComplete="off" name="apiKey" placeholder={aiSettings?.configured ? "留空表示不更换" : "输入 API Key"} required={!aiSettings?.configured} type="password" /></label>
-                <label className="consent-row"><input name="privacyConsent" required type="checkbox" /><span>允许将待整理的内容文本发送给所配置的 AI 服务。</span></label>
+                <label className="consent-row"><input name="privacyConsent" required type="checkbox" /><span>允许向该 AI 服务发送标题、作者、标签及可用的简介、字幕或站内总结。</span></label>
                 <div className="settings-actions">
-                  <button className="primary-button" disabled={isSavingAi} type="submit">{isSavingAi ? "保存中…" : "保存配置"}</button>
-                  <button className="secondary-button" disabled={!aiSettings?.enabled || isAnalyzing} onClick={() => void handleAnalyzeBatch()} type="button">{isAnalyzing ? "整理中…" : "整理 5 条"}</button>
+                  <button className="primary-button" disabled={aiControlsBusy} type="submit">{isSavingAi ? "保存中…" : "保存并启用"}</button>
+                  <button className="secondary-button" disabled={aiControlsBusy || !aiSettings?.enabled || isAnalyzing} onClick={() => void handleAnalyzeBatch()} type="button">{isAnalyzing ? "整理中…" : "整理 5 条"}</button>
                 </div>
               </form>
+              {aiSettings?.consentGranted || Boolean(queueStatus?.failedCount) ? (
+                <div className="settings-card ai-controls">
+                  <div className="settings-actions">
+                    {aiSettings?.configured && aiSettings.consentGranted ? (
+                      <button className="secondary-button" disabled={aiControlsBusy} onClick={() => void handleAiAction(aiSettings.enabled ? "pause" : "resume")} type="button">
+                        {aiSettings.enabled ? "暂停整理" : "恢复整理"}
+                      </button>
+                    ) : null}
+                    {aiSettings?.consentGranted ? (
+                      <button className="quiet-button" disabled={aiControlsBusy} onClick={() => void handleAiAction("revoke")} type="button">撤回云端授权</button>
+                    ) : null}
+                    {queueStatus?.failedCount ? (
+                      <button className="secondary-button" disabled={aiControlsBusy} onClick={() => void handleAiAction("retry")} type="button">
+                        重试 {queueStatus.failedCount} 条失败任务
+                      </button>
+                    ) : null}
+                  </div>
+                  {aiAction === "pause" || aiAction === "revoke" ? (
+                    <p role="status">正在更新授权状态。已发出的请求会先结束。</p>
+                  ) : null}
+                </div>
+              ) : null}
             </section>
           </div>
         </section>

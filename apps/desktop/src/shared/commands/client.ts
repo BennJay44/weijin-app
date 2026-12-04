@@ -7,6 +7,8 @@ import type {
   AnalysisQueueStatusView,
   BilibiliAuthStatus,
   CommandErrorShape,
+  CloudAiAction,
+  LibrarySetup,
   DouyinAuthStatus,
   FeedView,
   FeedbackInput,
@@ -204,6 +206,30 @@ export function disconnectXiaohongshu(): Promise<void> {
 
 export function getAiSettings(): Promise<AiSettingsView> {
   return invokeSafely("get_ai_settings");
+}
+
+export function getLibrarySetup(): Promise<LibrarySetup> {
+  return invokeSafely("get_library_setup");
+}
+
+export async function setDemoMode(enabled: boolean): Promise<LibrarySetup> {
+  try {
+    return await invoke<LibrarySetup>("set_demo_mode", { enabled });
+  } catch (error) {
+    throw normalizeCommandError(error);
+  }
+}
+
+export async function setCloudAiMode(action: CloudAiAction): Promise<AiSettingsView> {
+  try {
+    return await invoke<AiSettingsView>("set_cloud_ai_mode", { action });
+  } catch (error) {
+    throw normalizeCommandError(error);
+  }
+}
+
+export function retryFailedAiJobs(): Promise<AnalysisQueueStatusView> {
+  return invokeSafely("retry_failed_ai_jobs");
 }
 
 export async function saveCloudAiSettings(

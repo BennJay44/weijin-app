@@ -7,6 +7,7 @@ pub struct AiProviderSettings {
     pub model: String,
     pub secret_ref: String,
     pub enabled: bool,
+    pub consent_granted: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -22,4 +23,5 @@ pub struct AnalysisCandidate {
     pub current_source_hash: Option<String>,
     pub current_provider: Option<String>,
     pub current_model: Option<String>,
+    pub current_quality: Option<super::AnalysisQuality>,
 }

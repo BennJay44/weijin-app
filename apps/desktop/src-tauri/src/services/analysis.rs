@@ -1,11 +1,17 @@
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
+};
 
 use chrono::{Duration, Utc};
 use reqwest::Url;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
-use tokio::{sync::Mutex, time::sleep};
+use tokio::{
+    sync::{Mutex, MutexGuard, Notify},
+    time::sleep,
+};
 
 use crate::{
     ai::{
@@ -44,6 +50,10 @@ pub enum AnalysisServiceError {
     NotConfigured,
     #[error("启用云端分析前需要确认数据发送范围")]
     PrivacyConsentRequired,
+    #[error("AI 整理已暂停")]
+    Paused,
+    #[error("AI 整理配置已变更，请重新开始")]
+    SettingsChanged,
     #[error("AI Provider 配置无效")]
     InvalidSettings,
     #[error("后台整理内容 ID 无效")]
@@ -58,6 +68,15 @@ pub struct AiSettingsView {
     pub model: String,
     pub configured: bool,
     pub enabled: bool,
+    pub consent_granted: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CloudAiAction {
+    Pause,
+    Resume,
+    Revoke,
 }
 
 #[derive(Clone)]
@@ -104,6 +123,9 @@ pub struct AnalysisService {
     bilibili_gateway: Arc<dyn BilibiliGateway>,
     bilibili_credentials: Arc<dyn CredentialStore>,
     request_lock: Mutex<()>,
+    authorization_lock: Mutex<()>,
+    policy_revision: AtomicU64,
+    wake_background: Notify,
 }
 
 impl AnalysisService {
@@ -121,6 +143,9 @@ impl AnalysisService {
             bilibili_gateway,
             bilibili_credentials,
             request_lock: Mutex::new(()),
+            authorization_lock: Mutex::new(()),
+            policy_revision: AtomicU64::new(0),
+            wake_background: Notify::new(),
         }
     }
 
@@ -130,7 +155,10 @@ impl AnalysisService {
             .get_ai_settings()
             .await?
             .unwrap_or_else(default_settings);
-        Ok(settings_view(settings, self.api_keys.load()?.is_some()))
+        Ok(settings_view(
+            settings,
+            self.api_keys.load().is_ok_and(|key| key.is_some()),
+        ))
     }
 
     pub async fn save_cloud_settings(
@@ -142,6 +170,7 @@ impl AnalysisService {
         }
         validate_settings(&input.base_url, &input.model)?;
 
+        let _permit = self.authorization_lock.lock().await;
         let previous_key = self.api_keys.load()?;
         if let Some(value) = input.api_key.filter(|value| !value.trim().is_empty()) {
             self.api_keys
@@ -156,6 +185,7 @@ impl AnalysisService {
             model: input.model.trim().to_owned(),
             secret_ref: DEEPSEEK_LOCAL_SECRET_REF.to_owned(),
             enabled: true,
+            consent_granted: true,
         };
         if let Err(error) = self
             .repository
@@ -169,7 +199,56 @@ impl AnalysisService {
             return Err(error.into());
         }
 
+        self.policy_revision.fetch_add(1, Ordering::Relaxed);
+        self.wake_background.notify_one();
         Ok(settings_view(settings, true))
+    }
+
+    pub async fn set_cloud_mode(
+        &self,
+        action: CloudAiAction,
+    ) -> Result<AiSettingsView, AnalysisServiceError> {
+        let _permit = self.authorization_lock.lock().await;
+        let mut settings = self
+            .repository
+            .get_ai_settings()
+            .await?
+            .unwrap_or_else(default_settings);
+        let key_status = self.api_keys.load();
+        let configured = match action {
+            CloudAiAction::Resume => key_status?.is_some(),
+            _ => key_status.is_ok_and(|key| key.is_some()),
+        };
+        match action {
+            CloudAiAction::Pause => settings.enabled = false,
+            CloudAiAction::Resume => {
+                if !settings.consent_granted {
+                    return Err(AnalysisServiceError::PrivacyConsentRequired);
+                }
+                if !configured {
+                    return Err(AnalysisServiceError::NotConfigured);
+                }
+                settings.enabled = true;
+            }
+            CloudAiAction::Revoke => {
+                settings.enabled = false;
+                settings.consent_granted = false;
+            }
+        }
+        self.repository
+            .save_ai_settings(&settings, Utc::now())
+            .await?;
+        self.policy_revision.fetch_add(1, Ordering::Relaxed);
+        if settings.enabled {
+            self.wake_background.notify_one();
+        }
+        Ok(settings_view(settings, configured))
+    }
+
+    pub async fn retry_failed_jobs(&self) -> Result<AnalysisQueueStatusView, AnalysisServiceError> {
+        self.jobs.reset_failed(Utc::now()).await?;
+        self.wake_background.notify_one();
+        self.queue_status().await
     }
 
     pub async fn analyze_batch(
@@ -177,10 +256,10 @@ impl AnalysisService {
         requested_limit: u32,
     ) -> Result<AnalysisBatchView, AnalysisServiceError> {
         let _guard = self.request_lock.lock().await;
-        let (settings, provider) = self.configured_provider().await?;
+        let (settings, provider, revision) = self.configured_provider().await?;
         let limit = requested_limit.clamp(1, MAX_BATCH_SIZE);
         let candidates = self.repository.list_analysis_candidates(limit * 20).await?;
-        self.run_batch(&settings, &provider, candidates, limit)
+        self.run_batch(&settings, &provider, candidates, limit, revision)
             .await
     }
 
@@ -189,9 +268,9 @@ impl AnalysisService {
         item_id: &str,
     ) -> Result<AnalysisBatchView, AnalysisServiceError> {
         let _guard = self.request_lock.lock().await;
-        let (settings, provider) = self.configured_provider().await?;
+        let (settings, provider, revision) = self.configured_provider().await?;
         let candidate = self.repository.get_analysis_candidate(item_id).await?;
-        self.run_batch(&settings, &provider, vec![candidate], 1)
+        self.run_batch(&settings, &provider, vec![candidate], 1, revision)
             .await
     }
 
@@ -245,7 +324,10 @@ impl AnalysisService {
 
         loop {
             let delay_seconds = self.background_tick().await;
-            sleep(std::time::Duration::from_secs(delay_seconds)).await;
+            tokio::select! {
+                _ = sleep(std::time::Duration::from_secs(delay_seconds)) => {},
+                _ = self.wake_background.notified() => {},
+            }
         }
     }
 
@@ -298,6 +380,16 @@ impl AnalysisService {
                 self.schedule_background_retry(&job.id, job.attempts, "analysis_invalid")
                     .await;
             }
+            Err(
+                AnalysisServiceError::Paused
+                | AnalysisServiceError::PrivacyConsentRequired
+                | AnalysisServiceError::SettingsChanged
+                | AnalysisServiceError::NotConfigured,
+            ) => {
+                if self.jobs.release_claim(&job.id, Utc::now()).await.is_err() {
+                    tracing::warn!(job_id = job.id, "无法归还因 AI 设置变更中断的任务");
+                }
+            }
             Err(error) => {
                 let error_code = analysis_service_error_code(&error);
                 self.schedule_background_retry(&job.id, job.attempts, error_code)
@@ -332,15 +424,38 @@ impl AnalysisService {
         }
     }
 
-    async fn configured_provider(
-        &self,
-    ) -> Result<(AiProviderSettings, OpenAiCompatibleProvider), AnalysisServiceError> {
+    async fn active_settings(&self) -> Result<AiProviderSettings, AnalysisServiceError> {
         let settings = self
             .repository
             .get_ai_settings()
             .await?
-            .filter(|settings| settings.enabled)
             .ok_or(AnalysisServiceError::NotConfigured)?;
+        if !settings.consent_granted {
+            return Err(AnalysisServiceError::PrivacyConsentRequired);
+        }
+        if !settings.enabled {
+            return Err(AnalysisServiceError::Paused);
+        }
+        Ok(settings)
+    }
+
+    async fn cloud_permit(
+        &self,
+        revision: u64,
+    ) -> Result<MutexGuard<'_, ()>, AnalysisServiceError> {
+        let permit = self.authorization_lock.lock().await;
+        self.active_settings().await?;
+        if self.policy_revision.load(Ordering::Relaxed) != revision {
+            return Err(AnalysisServiceError::SettingsChanged);
+        }
+        Ok(permit)
+    }
+
+    async fn configured_provider(
+        &self,
+    ) -> Result<(AiProviderSettings, OpenAiCompatibleProvider, u64), AnalysisServiceError> {
+        let _permit = self.authorization_lock.lock().await;
+        let settings = self.active_settings().await?;
         let api_key = self
             .api_keys
             .load()?
@@ -350,7 +465,11 @@ impl AnalysisService {
             settings.model.clone(),
             api_key,
         )?;
-        Ok((settings, provider))
+        Ok((
+            settings,
+            provider,
+            self.policy_revision.load(Ordering::Relaxed),
+        ))
     }
 
     async fn run_batch(
@@ -359,6 +478,7 @@ impl AnalysisService {
         provider: &dyn AnalysisProvider,
         candidates: Vec<AnalysisCandidate>,
         limit: u32,
+        revision: u64,
     ) -> Result<AnalysisBatchView, AnalysisServiceError> {
         let mut result = AnalysisBatchView {
             analyzed_count: 0,
@@ -371,17 +491,22 @@ impl AnalysisService {
             if result.analyzed_count + result.failed_count >= limit {
                 break;
             }
-            let mut source = self.select_source(&candidate).await?;
+            let mut source = {
+                let _permit = self.cloud_permit(revision).await?;
+                self.select_source(&candidate).await?
+            };
             if source.queued {
                 result.queued_count += 1;
             }
             let mut used_metadata_fallback = false;
             loop {
                 let source_hash = source_hash(&candidate, &source);
-                if candidate.current_source_hash.as_deref() == Some(&source_hash)
+                let same_result = candidate.current_source_hash.as_deref() == Some(&source_hash)
                     && candidate.current_provider.as_deref() == Some(&settings.provider)
-                    && candidate.current_model.as_deref() == Some(&settings.model)
-                {
+                    && candidate.current_model.as_deref() == Some(&settings.model);
+                let would_downgrade = source.kind == "metadata"
+                    && candidate.current_quality == Some(AnalysisQuality::Full);
+                if same_result || would_downgrade {
                     result.skipped_count += 1;
                     self.jobs
                         .complete_item(&candidate.item_id, Utc::now())
@@ -389,6 +514,7 @@ impl AnalysisService {
                     break;
                 }
 
+                let permit = self.cloud_permit(revision).await?;
                 let analysis_id = self
                     .repository
                     .start_analysis(AnalysisStart {
@@ -406,20 +532,35 @@ impl AnalysisService {
                     title: candidate.title.clone(),
                     creator: candidate.creator.clone(),
                     source_kind: source.label.to_owned(),
+                    metadata_only: source.kind == "metadata",
                     source_text: source.text.clone(),
                     platform_tags: candidate.platform_tags.clone(),
                 };
 
-                match provider.analyze(&input).await {
+                let response = provider.analyze(&input).await;
+                drop(permit);
+                match response {
                     Ok(AnalysisOutput::Complete(output)) => {
                         self.repository
                             .complete_analysis(AnalysisCompletion {
                                 analysis_id: &analysis_id,
                                 video_id: &candidate.video_id,
                                 short_summary: &output.short_summary,
-                                overview: &output.overview,
-                                key_points: &output.key_points,
-                                worth_watching: &output.worth_watching,
+                                overview: if input.metadata_only {
+                                    &output.short_summary
+                                } else {
+                                    &output.overview
+                                },
+                                key_points: if input.metadata_only {
+                                    &[]
+                                } else {
+                                    &output.key_points
+                                },
+                                worth_watching: if input.metadata_only {
+                                    ""
+                                } else {
+                                    &output.worth_watching
+                                },
                                 tags: &output.tags,
                                 now: Utc::now(),
                             })
@@ -580,6 +721,7 @@ fn default_settings() -> AiProviderSettings {
         model: DEFAULT_MODEL.to_owned(),
         secret_ref: DEEPSEEK_LOCAL_SECRET_REF.to_owned(),
         enabled: false,
+        consent_granted: false,
     }
 }
 
@@ -589,7 +731,8 @@ fn settings_view(settings: AiProviderSettings, configured: bool) -> AiSettingsVi
         base_url: settings.base_url,
         model: settings.model,
         configured,
-        enabled: settings.enabled && configured,
+        enabled: settings.enabled && settings.consent_granted && configured,
+        consent_granted: settings.consent_granted,
     }
 }
 
@@ -732,6 +875,8 @@ fn analysis_service_error_code(error: &AnalysisServiceError) -> &'static str {
     match error {
         AnalysisServiceError::Provider(error) => provider_error_code(error),
         AnalysisServiceError::NotConfigured => "not_configured",
+        AnalysisServiceError::Paused => "ai_paused",
+        AnalysisServiceError::SettingsChanged => "ai_settings_changed",
         AnalysisServiceError::Storage(_) => "storage_error",
         AnalysisServiceError::ApiKeyStorage(_) => "credential_storage_error",
         AnalysisServiceError::BilibiliCredential(_) => "credential_error",
@@ -851,6 +996,18 @@ mod tests {
             Ok(())
         }
 
+        async fn release_claim(
+            &self,
+            _job_id: &str,
+            _now: chrono::DateTime<Utc>,
+        ) -> Result<(), StorageError> {
+            Ok(())
+        }
+
+        async fn reset_failed(&self, _now: chrono::DateTime<Utc>) -> Result<u64, StorageError> {
+            Ok(0)
+        }
+
         async fn status(&self) -> Result<AnalysisQueueStatus, StorageError> {
             Ok(AnalysisQueueStatus {
                 total_count: 0,
@@ -872,7 +1029,11 @@ mod tests {
     #[async_trait]
     impl AnalysisRepository for RecordingRepository {
         async fn get_ai_settings(&self) -> Result<Option<AiProviderSettings>, StorageError> {
-            unreachable!("本测试直接调用 run_batch")
+            Ok(Some(AiProviderSettings {
+                enabled: true,
+                consent_granted: true,
+                ..default_settings()
+            }))
         }
 
         async fn save_ai_settings(
@@ -1080,6 +1241,7 @@ mod tests {
             current_source_hash: None,
             current_provider: None,
             current_model: None,
+            current_quality: None,
         }
     }
 
@@ -1151,10 +1313,12 @@ mod tests {
                     model: "test".to_owned(),
                     secret_ref: "test".to_owned(),
                     enabled: true,
+                    consent_granted: true,
                 },
                 &MismatchThenMetadataProvider,
                 vec![candidate("王者荣耀角色手书")],
                 1,
+                0,
             )
             .await
             .expect("来源冲突应安全回退");
@@ -1177,6 +1341,159 @@ mod tests {
                 .as_slice(),
             ["基于当前视频简介的安全摘要"]
         );
+    }
+
+    #[derive(Default)]
+    struct BlockingProvider {
+        calls: std::sync::atomic::AtomicUsize,
+        entered: Notify,
+        release: Notify,
+    }
+
+    #[async_trait]
+    impl AnalysisProvider for BlockingProvider {
+        async fn analyze(&self, input: &AnalysisInput) -> Result<AnalysisOutput, ProviderError> {
+            assert!(input.metadata_only);
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            self.entered.notify_one();
+            self.release.notified().await;
+            Ok(AnalysisOutput::Complete(CompletedAnalysis {
+                short_summary: "来自标题的线索".to_owned(),
+                overview: "不应保存为系统概述".to_owned(),
+                key_points: vec!["不应出现".to_owned()],
+                worth_watching: "不应出现".to_owned(),
+                tags: vec!["试用".to_owned()],
+            }))
+        }
+    }
+
+    #[tokio::test]
+    async fn revocation_waits_for_started_request_then_blocks_remaining_batch_and_persists() {
+        use crate::{
+            domain::{SourceSnapshot, SourceType},
+            storage::{Database, LibraryRepository, SyncRepository},
+        };
+        use std::{
+            future::{Future, poll_fn},
+            task::Poll,
+        };
+
+        let path = std::env::temp_dir().join(format!("weijin-consent-{}.db", uuid::Uuid::new_v4()));
+        let database = Database::connect(&path).await.unwrap();
+        let keys = Arc::new(crate::ai::MemoryApiKeyStore::default());
+        let repo = database.analysis_repository();
+        let now = Utc::now();
+        database
+            .repository()
+            .reconcile_source_snapshot(SourceSnapshot {
+                is_complete: true,
+                platform: ContentPlatform::Zhihu,
+                source_type: SourceType::Favourite,
+                remote_source_id: "flow".to_owned(),
+                source_name: "本地测试".to_owned(),
+                observed_at: now,
+                items: (1..=2)
+                    .map(|n| ImportedContent {
+                        platform: ContentPlatform::Zhihu,
+                        external_id: format!("pilot:{n}"),
+                        canonical_url: format!("https://www.zhihu.com/question/{n}"),
+                        title: format!("用于测试撤回的标题 {n}"),
+                        creator: "本地假数据".to_owned(),
+                        cover_url: None,
+                        duration_seconds: 0,
+                        description: "只用于测试".to_owned(),
+                        platform_tags: vec![],
+                        saved_at: now,
+                        progress_seconds: 0,
+                        progress_ratio: 0.0,
+                    })
+                    .collect(),
+            })
+            .await
+            .unwrap();
+        let service = Arc::new(AnalysisService::new(
+            Arc::new(repo.clone()),
+            Arc::new(database.analysis_job_repository()),
+            keys.clone(),
+            Arc::new(WrongSubtitleGateway),
+            Arc::new(FixedCredentials),
+        ));
+        let input = SaveCloudAiSettings {
+            base_url: "https://example.invalid".to_owned(),
+            model: "mock".to_owned(),
+            api_key: Some("local-test-key".to_owned()),
+            privacy_consent: true,
+        };
+        assert!(!service.settings().await.unwrap().consent_granted);
+        assert!(service.save_cloud_settings(input).await.unwrap().enabled);
+        let pause = service.set_cloud_mode(CloudAiAction::Pause).await.unwrap();
+        assert!(!pause.enabled && pause.consent_granted);
+        assert!(matches!(
+            service.analyze_batch(2).await,
+            Err(AnalysisServiceError::Paused)
+        ));
+        assert!(
+            service
+                .set_cloud_mode(CloudAiAction::Resume)
+                .await
+                .unwrap()
+                .enabled
+        );
+
+        let candidates = repo.list_analysis_candidates(2).await.unwrap();
+        let first_id = candidates[0].item_id.clone();
+        let settings = service.active_settings().await.unwrap();
+        let revision = service.policy_revision.load(Ordering::Relaxed);
+        let provider = Arc::new(BlockingProvider::default());
+        let task = tokio::spawn({
+            let service = service.clone();
+            let provider = provider.clone();
+            async move {
+                service
+                    .run_batch(&settings, provider.as_ref(), candidates, 2, revision)
+                    .await
+            }
+        });
+
+        provider.entered.notified().await;
+        let mut revoke = Box::pin(service.set_cloud_mode(CloudAiAction::Revoke));
+        let polled = poll_fn(|context| Poll::Ready(revoke.as_mut().poll(context))).await;
+        assert!(polled.is_pending(), "已发出的请求仍在进行");
+        provider.release.notify_one();
+        let result = revoke.await.unwrap();
+        assert!(!result.enabled && !result.consent_granted && result.configured);
+        assert!(matches!(
+            task.await.unwrap(),
+            Err(AnalysisServiceError::PrivacyConsentRequired)
+        ));
+        assert_eq!(provider.calls.load(Ordering::Relaxed), 1);
+        let saved = database
+            .repository()
+            .get_recall_detail(&first_id)
+            .await
+            .unwrap();
+        assert_eq!(saved.overview.as_deref(), Some("来自标题的线索"));
+        assert!(saved.key_points.is_empty());
+
+        let reopened = Database::connect(&path).await.unwrap();
+        let restored = AnalysisService::new(
+            Arc::new(reopened.analysis_repository()),
+            Arc::new(reopened.analysis_job_repository()),
+            keys,
+            Arc::new(WrongSubtitleGateway),
+            Arc::new(FixedCredentials),
+        );
+        assert!(!restored.settings().await.unwrap().consent_granted);
+        assert!(matches!(
+            restored.set_cloud_mode(CloudAiAction::Resume).await,
+            Err(AnalysisServiceError::PrivacyConsentRequired)
+        ));
+        drop(restored);
+        drop(reopened);
+        drop(service);
+        drop(repo);
+        drop(database);
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

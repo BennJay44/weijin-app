@@ -175,7 +175,12 @@ export type AiSettingsView = {
   model: string;
   configured: boolean;
   enabled: boolean;
+  consentGranted: boolean;
 };
+
+export type CloudAiAction = "pause" | "resume" | "revoke";
+
+export type LibrarySetup = "empty" | "demo" | "ready";
 
 export type SaveCloudAiSettingsInput = {
   baseUrl: string;

@@ -39,11 +39,12 @@ function toCard(item: LibraryItemView) {
 
 type LibraryPageProps = {
   revision: number;
+  demo: boolean;
   submitting: boolean;
   onFeedback: (itemId: string, action: FeedbackAction, reason?: NegativeFeedbackReason, deferDays?: number) => void;
 };
 
-export function LibraryPage({ revision, submitting, onFeedback }: LibraryPageProps) {
+export function LibraryPage({ revision, demo, submitting, onFeedback }: LibraryPageProps) {
   const [draft, setDraft] = useState("");
   const [query, setQuery] = useState("");
   const [platform, setPlatform] = useState<ContentPlatform | "">("");
@@ -236,7 +237,7 @@ export function LibraryPage({ revision, submitting, onFeedback }: LibraryPagePro
 
       <div className="detail-column">
         {detailError || openError ? <p className="library-warning" role="alert">{openError ?? detailError}</p> : null}
-        <RecallDetailPanel detail={detail?.itemId === selectedId ? detail : null} emptyMessage="选择一条收藏查看详情。"
+        <RecallDetailPanel demo={demo} detail={detail?.itemId === selectedId ? detail : null} emptyMessage="选择一条收藏查看详情。"
           isAnalyzing={false} isLoading={detailLoading} isSubmitting={submitting} item={card}
           onFeedback={selected?.state === "pending" ? onFeedback : undefined}
           onOpen={(item) => void openItem(item.id, item.contentUrl)} />

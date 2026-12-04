@@ -16,6 +16,7 @@ type RecallDetailPanelProps = {
   isSubmitting: boolean;
   onOpen: (item: ContentCardView) => void;
   emptyMessage?: string;
+  demo?: boolean;
   onFeedback?: (
     itemId: string,
     action: FeedbackAction,
@@ -28,7 +29,7 @@ const sourceLabels: Record<AnalysisSourceKind, string> = {
   subtitle: "B 站已有字幕",
   bilibili_ai_subtitle: "B 站站内 AI 字幕",
   bilibili_ai_summary: "B 站站内 AI 总结",
-  metadata: "基于简介与标签整理",
+  metadata: "标题、简介与标签",
   fixture: "演示内容",
   pending: "等待分析",
 };
@@ -57,6 +58,7 @@ export function RecallDetailPanel({
   onOpen,
   onFeedback,
   emptyMessage,
+  demo = false,
 }: RecallDetailPanelProps) {
   const [showNegativeReasons, setShowNegativeReasons] = useState(false);
   const [showDeferChoices, setShowDeferChoices] = useState(false);
@@ -75,7 +77,10 @@ export function RecallDetailPanel({
   }
 
   const sourceKind = detail?.sourceKind ?? "pending";
-  const overview = detail?.overview ?? item.summary;
+  const metadataOnly = sourceKind === "metadata"
+    || (sourceKind === "pending" && item.platform !== "bilibili");
+  const example = demo || sourceKind === "fixture";
+  const overview = metadataOnly ? item.summary : detail?.overview ?? item.summary;
   const platformLabel = {
     bilibili: "B 站",
     zhihu: "知乎",
@@ -103,7 +108,7 @@ export function RecallDetailPanel({
             <span />
             {item.platform === "bilibili"
               ? "正在获取可用字幕并生成完整整理…"
-              : "正在根据平台提供的内容信息生成完整整理…"}
+              : "正在根据平台提供的标题与简介整理内容线索…"}
           </div>
         ) : null}
         <div className="detail-kicker">
@@ -116,9 +121,11 @@ export function RecallDetailPanel({
         <p className="detail-creator">{platformLabel} · {item.creator}</p>
 
         <div className="detail-actions">
-          <button className="watch-button" onClick={() => onOpen(item)} type="button">
-            <span>↗</span> 查看原内容
-          </button>
+          {!example ? (
+            <button className="watch-button" onClick={() => onOpen(item)} type="button">
+              <span>↗</span> 查看原内容
+            </button>
+          ) : null}
           {onFeedback ? <div className="detail-feedback" aria-label="处理这条内容">
             <button aria-expanded={showDeferChoices} disabled={isSubmitting} onClick={() => {
               setShowNegativeReasons(false);
@@ -174,10 +181,13 @@ export function RecallDetailPanel({
         ) : null}
 
         <section className="summary-section">
-          <div className="section-heading"><span>01</span><h2>内容概览</h2></div>
-          <p>{isLoading ? "正在读取本地总结…" : overview ?? "正在准备这条内容的系统总结。"}</p>
+          <div className="section-heading"><span>01</span><h2>{metadataOnly ? "内容线索" : "内容概览"}</h2></div>
+          <p>{isLoading ? "正在读取本地整理…" : overview ?? "暂无可用整理。"}</p>
+          {metadataOnly ? <p className="detail-placeholder">可用来源只有平台元数据，内容线索仅供判断是否打开原文。</p> : null}
         </section>
 
+        {!metadataOnly && !example ? (
+          <>
         <section className="summary-section">
           <div className="section-heading"><span>02</span><h2>关键要点</h2></div>
           {detail?.keyPoints.length ? (
@@ -193,6 +203,9 @@ export function RecallDetailPanel({
           <div><span>✦</span><h2>为什么现在值得看</h2></div>
           <p>{detail?.worthWatching ?? (isAnalyzing ? "正在判断内容价值和适合的使用场景…" : "正在等待完整整理。")}</p>
         </section>
+
+          </>
+        ) : null}
 
         <div className="detail-tags">
           {item.tags.map((tag) => <span key={tag}>#{tag}</span>)}

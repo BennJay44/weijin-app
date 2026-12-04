@@ -64,6 +64,8 @@ pub trait AnalysisJobRepository: Send + Sync {
         error_code: &str,
         now: DateTime<Utc>,
     ) -> Result<(), StorageError>;
+    async fn release_claim(&self, job_id: &str, now: DateTime<Utc>) -> Result<(), StorageError>;
+    async fn reset_failed(&self, now: DateTime<Utc>) -> Result<u64, StorageError>;
     async fn status(&self) -> Result<AnalysisQueueStatus, StorageError>;
     async fn card_updates(
         &self,
@@ -130,7 +132,7 @@ impl AnalysisJobRepository for SqliteAnalysisJobRepository {
                 ?
             FROM library_entries le
             JOIN videos v ON v.id = le.video_id
-            WHERE v.availability = 'available'
+            WHERE v.availability = 'available' AND v.is_demo = 0
               AND NOT EXISTS (
                   SELECT 1
                   FROM analyses a
@@ -168,7 +170,7 @@ impl AnalysisJobRepository for SqliteAnalysisJobRepository {
                   FROM library_entries le
                   JOIN videos v ON v.id = le.video_id
                   WHERE jobs.id = ? || le.id
-                    AND v.availability = 'available'
+                    AND v.availability = 'available' AND v.is_demo = 0
                     AND NOT EXISTS (
                         SELECT 1
                         FROM analyses a
@@ -251,6 +253,11 @@ impl AnalysisJobRepository for SqliteAnalysisJobRepository {
                 SELECT id
                 FROM jobs
                 WHERE kind = ? AND status = 'queued' AND available_at <= ?
+                  AND EXISTS (
+                      SELECT 1 FROM library_entries le JOIN videos v ON v.id = le.video_id
+                      WHERE le.id = json_extract(jobs.payload_json, '$.itemId')
+                        AND v.is_demo = 0 AND v.availability = 'available'
+                  )
                 ORDER BY available_at ASC, created_at ASC, id ASC
                 LIMIT 1
             )
@@ -326,13 +333,46 @@ impl AnalysisJobRepository for SqliteAnalysisJobRepository {
         update_job_status(&self.pool, job_id, "failed", Some(error_code), None, now).await
     }
 
+    async fn release_claim(&self, job_id: &str, now: DateTime<Utc>) -> Result<(), StorageError> {
+        sqlx::query(
+            "UPDATE jobs SET status = 'queued', attempts = MAX(attempts - 1, 0),
+                lease_expires_at = NULL, updated_at = ? WHERE id = ? AND status = 'running'",
+        )
+        .bind(now.to_rfc3339())
+        .bind(job_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    async fn reset_failed(&self, now: DateTime<Utc>) -> Result<u64, StorageError> {
+        let timestamp = now.to_rfc3339();
+        let rows = sqlx::query(
+            r#"
+            UPDATE jobs SET status = 'queued', attempts = 0, available_at = ?, updated_at = ?,
+                lease_expires_at = NULL, last_error_code = NULL
+            WHERE kind = ? AND status = 'failed' AND EXISTS (
+                SELECT 1 FROM library_entries le JOIN videos v ON v.id = le.video_id
+                WHERE le.id = json_extract(jobs.payload_json, '$.itemId')
+                  AND v.is_demo = 0 AND v.availability = 'available'
+            )
+            "#,
+        )
+        .bind(&timestamp)
+        .bind(&timestamp)
+        .bind(analysis_job_kind())
+        .execute(&self.pool)
+        .await?;
+        Ok(rows.rows_affected())
+    }
+
     async fn status(&self) -> Result<AnalysisQueueStatus, StorageError> {
         let total_count: i64 = sqlx::query_scalar(
             r#"
             SELECT COUNT(*)
             FROM library_entries le
             JOIN videos v ON v.id = le.video_id
-            WHERE v.availability = 'available'
+            WHERE v.availability = 'available' AND v.is_demo = 0
             "#,
         )
         .fetch_one(&self.pool)
@@ -343,7 +383,7 @@ impl AnalysisJobRepository for SqliteAnalysisJobRepository {
             FROM library_entries le
             JOIN videos v ON v.id = le.video_id
             JOIN analyses a ON a.video_id = v.id
-            WHERE v.availability = 'available'
+            WHERE v.availability = 'available' AND v.is_demo = 0
               AND a.is_current = 1
               AND a.status = 'complete'
               AND (a.analysis_version = ? OR a.provider = 'fixture')
@@ -359,7 +399,11 @@ impl AnalysisJobRepository for SqliteAnalysisJobRepository {
                 COALESCE(SUM(CASE WHEN status = 'running' THEN 1 ELSE 0 END), 0) AS running_count,
                 COALESCE(SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END), 0) AS failed_count
             FROM jobs
-            WHERE kind = ?
+            WHERE kind = ? AND EXISTS (
+                SELECT 1 FROM library_entries le JOIN videos v ON v.id = le.video_id
+                WHERE le.id = json_extract(jobs.payload_json, '$.itemId')
+                  AND v.is_demo = 0 AND v.availability = 'available'
+            )
             "#,
         )
         .bind(analysis_job_kind())
@@ -459,9 +503,58 @@ mod tests {
     use crate::storage::Database;
 
     #[tokio::test]
+    async fn policy_release_preserves_attempts_and_manual_retry_resets_failed_jobs() {
+        let database = Database::in_memory().await.unwrap();
+        database.seed_demo_data().await.unwrap();
+        sqlx::query("UPDATE videos SET is_demo = 0 WHERE id = 'video-watch-later'")
+            .execute(&database.pool)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM analyses WHERE video_id = 'video-watch-later'")
+            .execute(&database.pool)
+            .await
+            .unwrap();
+        let jobs = database.analysis_job_repository();
+        let now = Utc::now();
+        assert_eq!(jobs.enqueue_incomplete(now).await.unwrap(), 1);
+        let job = jobs
+            .claim_next(now, now + Duration::minutes(1))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(job.attempts, 1);
+        jobs.release_claim(&job.id, now).await.unwrap();
+        let next = jobs
+            .claim_next(now, now + Duration::minutes(1))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(next.attempts, 1);
+        jobs.fail_job(&job.id, "provider_unavailable", now)
+            .await
+            .unwrap();
+        assert_eq!(jobs.status().await.unwrap().failed_count, 1);
+        assert_eq!(jobs.reset_failed(now).await.unwrap(), 1);
+        assert_eq!(jobs.reset_failed(now).await.unwrap(), 0);
+        assert_eq!(jobs.status().await.unwrap().failed_count, 0);
+        assert_eq!(
+            jobs.claim_next(now, now + Duration::minutes(1))
+                .await
+                .unwrap()
+                .unwrap()
+                .attempts,
+            1
+        );
+    }
+
+    #[tokio::test]
     async fn enqueue_is_idempotent_and_skips_trusted_cached_analysis() {
         let database = Database::in_memory().await.expect("数据库应创建");
-        database.seed_demo_data().await.expect("演示数据应写入");
+        database.seed_demo_data().await.expect("应导入固定内容");
+        sqlx::query("UPDATE videos SET is_demo = 0")
+            .execute(&database.pool)
+            .await
+            .unwrap();
         let repository = database.analysis_job_repository();
         let now = Utc::now();
 
@@ -520,7 +613,11 @@ mod tests {
     #[tokio::test]
     async fn priority_claim_retry_and_lease_recovery_are_persistent() {
         let database = Database::in_memory().await.expect("数据库应创建");
-        database.seed_demo_data().await.expect("演示数据应写入");
+        database.seed_demo_data().await.expect("应导入固定内容");
+        sqlx::query("UPDATE videos SET is_demo = 0")
+            .execute(&database.pool)
+            .await
+            .unwrap();
         let repository = database.analysis_job_repository();
         let now = Utc::now();
         sqlx::query(

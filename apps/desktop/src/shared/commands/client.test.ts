@@ -12,6 +12,10 @@ import {
   getFeed,
   getRecallDetail,
   getSyncStatuses,
+  getLibrarySetup,
+  retryFailedAiJobs,
+  setCloudAiMode,
+  setDemoMode,
   listLibraryFolders,
   openLibraryItem,
   searchLibrary,
@@ -44,6 +48,30 @@ const mockedInvoke = vi.mocked(invoke);
 beforeEach(() => {
   mockedOpenUrl.mockReset();
   mockedInvoke.mockReset();
+});
+
+describe("AI 控制与体验示例", () => {
+  it("运行控制和重试不携带密钥或内容正文", async () => {
+    mockedInvoke.mockResolvedValue(undefined);
+    await setCloudAiMode("pause");
+    await setCloudAiMode("revoke");
+    await retryFailedAiJobs();
+    expect(mockedInvoke.mock.calls).toEqual([
+      ["set_cloud_ai_mode", { action: "pause" }],
+      ["set_cloud_ai_mode", { action: "revoke" }],
+      ["retry_failed_ai_jobs"],
+    ]);
+  });
+
+  it("读取首次使用状态后仍需显式进入示例", async () => {
+    mockedInvoke.mockResolvedValueOnce("empty").mockResolvedValueOnce("demo");
+    await expect(getLibrarySetup()).resolves.toBe("empty");
+    await expect(setDemoMode(true)).resolves.toBe("demo");
+    expect(mockedInvoke.mock.calls).toEqual([
+      ["get_library_setup"],
+      ["set_demo_mode", { enabled: true }],
+    ]);
+  });
 });
 
 describe("AI Provider 命令", () => {

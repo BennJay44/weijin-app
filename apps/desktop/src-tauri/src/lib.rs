@@ -18,12 +18,13 @@ use commands::{
     complete_xiaohongshu_login, complete_zhihu_login, disconnect_bilibili, disconnect_douyin,
     disconnect_xiaohongshu, disconnect_zhihu, get_ai_settings, get_analysis_card_updates,
     get_analysis_queue_status, get_bilibili_auth_status, get_douyin_auth_status, get_feed,
-    get_recall_detail, get_sync_statuses, get_xiaohongshu_auth_status, get_zhihu_auth_status,
-    list_library_folders, poll_bilibili_qr_login, prioritize_analysis_items,
-    record_feed_visibility, record_item_open, record_library_item_open, rotate_feed,
-    save_cloud_ai_settings, search_library, start_bilibili_qr_login, start_douyin_login,
-    start_xiaohongshu_login, start_zhihu_login, submit_feedback, sync_bilibili_library,
-    sync_douyin_library, sync_xiaohongshu_library, sync_zhihu_library, undo_feedback,
+    get_library_setup, get_recall_detail, get_sync_statuses, get_xiaohongshu_auth_status,
+    get_zhihu_auth_status, list_library_folders, poll_bilibili_qr_login, prioritize_analysis_items,
+    record_feed_visibility, record_item_open, record_library_item_open, retry_failed_ai_jobs,
+    rotate_feed, save_cloud_ai_settings, search_library, set_cloud_ai_mode, set_demo_mode,
+    start_bilibili_qr_login, start_douyin_login, start_xiaohongshu_login, start_zhihu_login,
+    submit_feedback, sync_bilibili_library, sync_douyin_library, sync_xiaohongshu_library,
+    sync_zhihu_library, undo_feedback,
 };
 use services::{
     AnalysisService, BilibiliService, DouyinService, FeedService, XiaohongshuService, ZhihuService,
@@ -45,7 +46,6 @@ pub fn run() {
             fs::create_dir_all(&app_data_dir)?;
             let database_path = app_data_dir.join("bili-recall.db");
             let database = tauri::async_runtime::block_on(Database::connect(&database_path))?;
-            tauri::async_runtime::block_on(database.seed_demo_data())?;
 
             let repository = Arc::new(database.repository());
             let feed_service = Arc::new(FeedService::new(repository.clone()));
@@ -95,7 +95,7 @@ pub fn run() {
                 douyin_service,
                 xiaohongshu_service,
                 analysis_service,
-                database.sync_history(),
+                database,
             ));
             tauri::async_runtime::spawn(background_analysis.run_background());
 
@@ -135,6 +135,10 @@ pub fn run() {
             sync_xiaohongshu_library,
             disconnect_xiaohongshu,
             get_ai_settings,
+            get_library_setup,
+            set_demo_mode,
+            set_cloud_ai_mode,
+            retry_failed_ai_jobs,
             save_cloud_ai_settings,
             analyze_library_batch,
             analyze_recall_item,

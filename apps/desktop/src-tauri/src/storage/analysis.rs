@@ -73,7 +73,8 @@ struct SettingsRow {
     base_url: String,
     model: String,
     secret_ref: String,
-    enabled: i64,
+    enabled: bool,
+    consent_granted: bool,
 }
 
 #[derive(FromRow)]
@@ -89,13 +90,14 @@ struct CandidateRow {
     current_source_hash: Option<String>,
     current_provider: Option<String>,
     current_model: Option<String>,
+    current_quality: Option<String>,
 }
 
 #[async_trait]
 impl AnalysisRepository for SqliteAnalysisRepository {
     async fn get_ai_settings(&self) -> Result<Option<AiProviderSettings>, StorageError> {
         let row = sqlx::query_as::<_, SettingsRow>(
-            "SELECT provider, base_url, model, keychain_account AS secret_ref, enabled FROM ai_settings WHERE id = 1",
+            "SELECT provider, base_url, model, keychain_account AS secret_ref, enabled, consent_granted FROM ai_settings WHERE id = 1",
         )
         .fetch_optional(&self.pool)
         .await?;
@@ -104,7 +106,8 @@ impl AnalysisRepository for SqliteAnalysisRepository {
             base_url: row.base_url,
             model: row.model,
             secret_ref: row.secret_ref,
-            enabled: row.enabled == 1,
+            enabled: row.enabled,
+            consent_granted: row.consent_granted,
         }))
     }
 
@@ -116,14 +119,15 @@ impl AnalysisRepository for SqliteAnalysisRepository {
         sqlx::query(
             r#"
             INSERT INTO ai_settings (
-                id, provider, base_url, model, keychain_account, enabled, updated_at
-            ) VALUES (1, ?, ?, ?, ?, ?, ?)
+                id, provider, base_url, model, keychain_account, enabled, consent_granted, updated_at
+            ) VALUES (1, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(id) DO UPDATE SET
                 provider = excluded.provider,
                 base_url = excluded.base_url,
                 model = excluded.model,
                 keychain_account = excluded.keychain_account,
                 enabled = excluded.enabled,
+                consent_granted = excluded.consent_granted,
                 updated_at = excluded.updated_at
             "#,
         )
@@ -131,7 +135,8 @@ impl AnalysisRepository for SqliteAnalysisRepository {
         .bind(&settings.base_url)
         .bind(&settings.model)
         .bind(&settings.secret_ref)
-        .bind(i64::from(settings.enabled))
+        .bind(settings.enabled)
+        .bind(settings.consent_granted)
         .bind(now.to_rfc3339())
         .execute(&self.pool)
         .await?;
@@ -155,14 +160,15 @@ impl AnalysisRepository for SqliteAnalysisRepository {
                 v.platform_tags_json,
                 a.source_hash AS current_source_hash,
                 a.provider AS current_provider,
-                a.model AS current_model
+                a.model AS current_model,
+                a.quality_level AS current_quality
             FROM videos v
             JOIN library_entries le ON le.video_id = v.id
             LEFT JOIN analyses a ON a.video_id = v.id
                 AND a.is_current = 1
                 AND a.status = 'complete'
                 AND (a.analysis_version = ? OR a.provider = 'fixture')
-            WHERE v.availability = 'available'
+            WHERE v.availability = 'available' AND v.is_demo = 0
             ORDER BY
                 CASE WHEN a.id IS NULL THEN 0 ELSE 1 END,
                 le.last_saved_at DESC,
@@ -195,14 +201,15 @@ impl AnalysisRepository for SqliteAnalysisRepository {
                 v.platform_tags_json,
                 a.source_hash AS current_source_hash,
                 a.provider AS current_provider,
-                a.model AS current_model
+                a.model AS current_model,
+                a.quality_level AS current_quality
             FROM library_entries le
             JOIN videos v ON v.id = le.video_id
             LEFT JOIN analyses a ON a.video_id = v.id
                 AND a.is_current = 1
                 AND a.status = 'complete'
                 AND (a.analysis_version = ? OR a.provider = 'fixture')
-            WHERE le.id = ? AND v.availability = 'available'
+            WHERE le.id = ? AND v.availability = 'available' AND v.is_demo = 0
             "#,
         )
         .bind(CURRENT_ANALYSIS_VERSION)
@@ -226,6 +233,7 @@ impl AnalysisRepository for SqliteAnalysisRepository {
             ON CONFLICT(video_id, source_hash, provider, model) DO UPDATE SET
                 status = 'pending',
                 updated_at = excluded.updated_at
+            WHERE NOT (analyses.is_current = 1 AND analyses.status = 'complete')
             "#,
         )
         .bind(&proposed_id)
@@ -288,7 +296,7 @@ impl AnalysisRepository for SqliteAnalysisRepository {
         error_code: &str,
         now: DateTime<Utc>,
     ) -> Result<(), StorageError> {
-        sqlx::query("UPDATE analyses SET status = 'failed', updated_at = ? WHERE id = ?")
+        sqlx::query("UPDATE analyses SET status = 'failed', updated_at = ? WHERE id = ? AND NOT (is_current = 1 AND status = 'complete')")
             .bind(now.to_rfc3339())
             .bind(analysis_id)
             .execute(&self.pool)
@@ -316,6 +324,10 @@ fn row_to_analysis_candidate(row: CandidateRow) -> Result<AnalysisCandidate, Sto
         current_source_hash: row.current_source_hash,
         current_provider: row.current_provider,
         current_model: row.current_model,
+        current_quality: row
+            .current_quality
+            .as_deref()
+            .map(AnalysisQuality::from_db_value),
     })
 }
 
@@ -338,6 +350,7 @@ mod tests {
                     model: "deepseek-v4-flash".to_owned(),
                     secret_ref: "local-file:deepseek-api-key".to_owned(),
                     enabled: true,
+                    consent_granted: true,
                 },
                 Utc::now(),
             )
@@ -356,7 +369,11 @@ mod tests {
     #[tokio::test]
     async fn failed_reanalysis_keeps_previous_current_summary() {
         let database = Database::in_memory().await.expect("应创建测试数据库");
-        database.seed_demo_data().await.expect("应导入演示数据");
+        database.seed_demo_data().await.expect("应导入固定内容");
+        sqlx::query("UPDATE videos SET is_demo = 0")
+            .execute(&database.pool)
+            .await
+            .unwrap();
         let analysis_repository = database.analysis_repository();
         let library_repository = database.repository();
         let candidates = analysis_repository
@@ -405,7 +422,11 @@ mod tests {
     #[tokio::test]
     async fn structured_analysis_round_trips_to_recall_detail() {
         let database = Database::in_memory().await.expect("应创建测试数据库");
-        database.seed_demo_data().await.expect("应导入演示数据");
+        database.seed_demo_data().await.expect("应导入固定内容");
+        sqlx::query("UPDATE videos SET is_demo = 0")
+            .execute(&database.pool)
+            .await
+            .unwrap();
         let analysis_repository = database.analysis_repository();
         let library_repository = database.repository();
         let candidate = analysis_repository
@@ -464,7 +485,11 @@ mod tests {
     #[tokio::test]
     async fn selected_item_resolves_exact_analysis_candidate() {
         let database = Database::in_memory().await.expect("应创建测试数据库");
-        database.seed_demo_data().await.expect("应导入演示数据");
+        database.seed_demo_data().await.expect("应导入固定内容");
+        sqlx::query("UPDATE videos SET is_demo = 0")
+            .execute(&database.pool)
+            .await
+            .unwrap();
         let repository = database.analysis_repository();
 
         let candidate = repository

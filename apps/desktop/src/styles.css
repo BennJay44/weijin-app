@@ -1364,3 +1364,28 @@ nav button.active {
   color: var(--accent-deep);
   font-size: 12px;
 }
+
+.demo-banner {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 6px 18px;
+  background: var(--warning-soft);
+  color: var(--warning);
+  font-size: 12px;
+}
+
+.library-welcome .settings-actions {
+  margin-top: 12px;
+}
+
+.ai-controls {
+  margin-top: 10px;
+  padding: 12px 16px;
+}
+
+.ai-controls p {
+  margin: 6px 0 0;
+  color: var(--ink-soft);
+  font-size: 12px;
+}

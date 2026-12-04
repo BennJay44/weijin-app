@@ -50,7 +50,7 @@ export function RecallCard({ item, isSelected, openedInBatch, onSelect }: Recall
           <p className="list-summary">{item.summary ?? "等待整理"}</p>
           <div className="list-tags">
             {item.tags.slice(0, 3).map((tag) => <span key={tag}>{tag}</span>)}
-            {item.analysisQuality === "limited" ? <em>简要整理</em> : null}
+            {item.analysisQuality === "limited" ? <em>内容线索</em> : null}
           </div>
         </div>
       </button>

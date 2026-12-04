@@ -812,29 +812,14 @@ impl SyncRepository for SqliteLibraryRepository {
         sqlx::query(
             r#"
             DELETE FROM library_entries
-            WHERE id IN (
-                'entry-watch-later',
-                'entry-favourite',
-                'entry-old-interest',
-                'entry-recent'
-            )
+            WHERE video_id IN (SELECT id FROM videos WHERE is_demo = 1)
             "#,
         )
         .execute(&mut *transaction)
         .await?;
-        sqlx::query(
-            r#"
-            DELETE FROM videos
-            WHERE id IN (
-                'video-watch-later',
-                'video-favourite',
-                'video-old-interest',
-                'video-recent'
-            )
-            "#,
-        )
-        .execute(&mut *transaction)
-        .await?;
+        sqlx::query("DELETE FROM videos WHERE is_demo = 1")
+            .execute(&mut *transaction)
+            .await?;
         transaction.commit().await?;
         Ok(())
     }
