@@ -32,3 +32,6 @@ uuid = { version = "1", features = ["serde", "v4"] }
 objc2 = "0.6"
 objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSOpenPanel", "NSPanel", "NSResponder", "NSSavePanel", "NSWindow"] }
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSString", "NSURL"] }
+
+[target.'cfg(windows)'.dependencies]
+rfd = { version = "0.18.0", default-features = false }

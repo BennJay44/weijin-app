@@ -2,7 +2,7 @@ name: Desktop checks
 
 on:
   push:
-    branches: [main]
+    branches: [main, feat/windows-x64-release]
   pull_request:
   workflow_dispatch:
 
@@ -37,3 +37,52 @@ jobs:
           cargo fmt --check --manifest-path "$CARGO_MANIFEST"
           cargo clippy --locked --manifest-path "$CARGO_MANIFEST" --all-targets --all-features -- -D warnings
           cargo test --locked --manifest-path "$CARGO_MANIFEST"
+
+  windows-x64:
+    runs-on: windows-2025
+    timeout-minutes: 40
+    env:
+      CARGO_MANIFEST: apps/desktop/src-tauri/Cargo.toml
+      WINDOWS_TARGET: x86_64-pc-windows-msvc
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+          cache: npm
+      - name: Install Rust toolchain
+        run: |
+          rustup toolchain install 1.96.1 --profile minimal --component rustfmt --component clippy
+          rustup override set 1.96.1
+          rustup target add $env:WINDOWS_TARGET
+      - run: npm ci
+      - name: Build frontend for Windows checks
+        run: npm run build
+      - name: Check Windows Rust
+        run: |
+          cargo fmt --check --manifest-path $env:CARGO_MANIFEST
+          cargo clippy --locked --manifest-path $env:CARGO_MANIFEST --target $env:WINDOWS_TARGET --all-targets --all-features -- -D warnings
+          cargo test --locked --manifest-path $env:CARGO_MANIFEST --target $env:WINDOWS_TARGET
+      - name: Build the Windows x64 installer
+        run: npm run tauri -- build --target $env:WINDOWS_TARGET --bundles nsis -- --locked
+      - name: Install, start, reinstall and uninstall
+        run: |
+          $bundle = "apps/desktop/src-tauri/target/$env:WINDOWS_TARGET/release/bundle/nsis"
+          $installers = @(Get-ChildItem -LiteralPath $bundle -Filter '*_x64-setup.exe' -File)
+          if ($installers.Count -ne 1) {
+            throw "Expected one Windows x64 installer, found $($installers.Count)"
+          }
+          ./.github/scripts/windows-smoke.ps1 -InstallerPath $installers[0].FullName
+          $version = (Get-Content 'apps/desktop/src-tauri/tauri.conf.json' -Raw | ConvertFrom-Json).version
+          $output = New-Item -Path (Join-Path $env:RUNNER_TEMP 'weijin-windows-x64') -ItemType Directory
+          $name = "weijin_${version}_x64-setup.exe"
+          $installer = Join-Path $output.FullName $name
+          Copy-Item -LiteralPath $installers[0].FullName -Destination $installer
+          $hash = (Get-FileHash -LiteralPath $installer -Algorithm SHA256).Hash.ToLowerInvariant()
+          Set-Content -LiteralPath "$installer.sha256" -Value "$hash  $name" -Encoding ascii
+          Write-Host "Commit $env:GITHUB_SHA. Signature: $((Get-AuthenticodeSignature -LiteralPath $installer).Status). SHA256: $hash"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: weijin-windows-x64-candidate
+          path: ${{ runner.temp }}/weijin-windows-x64/
+          if-no-files-found: error

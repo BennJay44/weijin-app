@@ -60,7 +60,26 @@ async fn choose_path(app: &AppHandle, dialog: FileDialog) -> Result<Option<PathB
     receiver.await.map_err(|_| BackupError::Dialog)?
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(windows)]
+async fn choose_path(app: &AppHandle, dialog: FileDialog) -> Result<Option<PathBuf>, BackupError> {
+    use tauri::Manager;
+
+    let parent = app.get_webview_window("main").ok_or(BackupError::Dialog)?;
+    let builder = rfd::AsyncFileDialog::new()
+        .set_parent(&parent)
+        .set_title(dialog.prompt);
+    let selected = if let Some(name) = dialog.default_name {
+        builder.set_file_name(name).save_file().await
+    } else {
+        builder
+            .add_filter("未尽备份（JSON）", &["json"])
+            .pick_file()
+            .await
+    };
+    Ok(selected.map(|file| file.path().to_path_buf()))
+}
+
+#[cfg(not(any(target_os = "macos", windows)))]
 async fn choose_path(_app: &AppHandle, dialog: FileDialog) -> Result<Option<PathBuf>, BackupError> {
     let _ = (dialog.prompt, dialog.default_name);
     Err(BackupError::Dialog)

@@ -92,7 +92,7 @@
 
 负反馈会逐渐降低同类内容的排序。选择“以后再看”时可以延后 1、3 或 7 天，反馈提交后可以立即撤销。
 
-### 书签与本地备份（macOS）
+### 书签与本地备份（macOS、Windows）
 
 从 **设置 → 数据与备份** 导出 HTML 书签，可在浏览器的书签管理器中导入。书签按平台分组，保留标题和可验证的官方链接。
 
@@ -116,11 +116,10 @@
 
 ### 环境要求
 
-- macOS 13 或更新版本；
-- Node.js 与 npm；
-- Rust stable；
-- Xcode Command Line Tools；
-- [Tauri 2 系统依赖](https://v2.tauri.app/start/prerequisites/)。
+- macOS 13 或更新版本，使用 Xcode Command Line Tools。
+- Windows 11 x64，使用 Visual Studio C++ Build Tools、Windows SDK 和 Microsoft Edge WebView2。
+- Node.js 24、npm 和 Rust。持续集成使用 Rust 1.96.1。
+- 见 [Tauri 2 系统依赖](https://v2.tauri.app/start/prerequisites/)。
 
 ### 启动开发版本
 
@@ -142,6 +141,20 @@ npm run tauri -- build
 ```text
 apps/desktop/src-tauri/target/release/bundle/macos/未尽.app
 ```
+
+### 构建 Windows x64 安装包
+
+在 Windows x64 的 PowerShell 中运行：
+
+```powershell
+rustup target add x86_64-pc-windows-msvc
+npm ci
+npm run tauri -- build --target x86_64-pc-windows-msvc --bundles nsis -- --locked
+```
+
+安装包位于 `apps/desktop/src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/`。安装范围为当前用户。缺少 WebView2 时，安装程序需要联网下载运行时。该用户的数据保存在 `%APPDATA%\com.bennjay.bili-recall`。
+
+GitHub Actions 的 Windows x64 任务检查安装、启动、SQLite、重装保留数据和卸载，并保存安装包与 SHA-256。Actions 的候选产物用于试用。用户在另一台设备上使用时，可以导入本地备份并重新登录平台。
 
 ### 配置 AI
 
@@ -204,7 +217,8 @@ cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml
 - [x] 提供浏览器书签导出和本地备份恢复；
 - [ ] 探索无字幕内容的可靠整理方案；
 - [ ] 支持本地模型，进一步降低云端依赖；
-- [ ] 完成 Windows 与 Linux 的构建和交互适配；
+- [ ] 完成 Windows x64 真机验收及公开发行；
+- [ ] 完成 Linux 的构建和交互适配；
 - [ ] 提供签名后的 macOS Release。
 
 ## 项目缘起

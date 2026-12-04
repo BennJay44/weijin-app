@@ -1097,7 +1097,7 @@ export function App() {
           <div className="settings-container">
             <header className="settings-heading">
               <div><p className="eyebrow">偏好</p><h1>设置</h1></div>
-              <p>连接与配置只保存在这台 Mac。</p>
+              <p>连接与配置只保存在这台设备。</p>
             </header>
 
             <section className="settings-section" aria-labelledby="sources-title">
