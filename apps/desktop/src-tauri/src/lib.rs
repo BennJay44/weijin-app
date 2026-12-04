@@ -103,6 +103,10 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            commands::backup::export_bookmark_file,
+            commands::backup::export_local_backup,
+            commands::backup::preview_local_backup,
+            commands::backup::restore_local_backup,
             get_feed,
             rotate_feed,
             record_feed_visibility,

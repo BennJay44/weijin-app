@@ -1,4 +1,5 @@
 mod analysis;
+pub(crate) mod backup;
 mod collection;
 mod daily_recall;
 mod jobs;
@@ -52,14 +53,17 @@ impl Database {
         Ok(Self { pool })
     }
 
-    #[cfg(test)]
-    pub async fn in_memory() -> Result<Self, StorageError> {
+    pub(crate) async fn in_memory() -> Result<Self, StorageError> {
         let pool = SqlitePoolOptions::new()
             .max_connections(1)
             .connect("sqlite::memory:")
             .await?;
         MIGRATOR.run(&pool).await?;
         Ok(Self { pool })
+    }
+
+    pub(crate) async fn close_for_backup(self) {
+        self.pool.close().await;
     }
 
     pub(crate) fn sync_history(&self) -> SyncHistory {

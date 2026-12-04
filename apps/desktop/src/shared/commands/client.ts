@@ -6,6 +6,10 @@ import type {
   AnalysisCardUpdateView,
   AnalysisQueueStatusView,
   BilibiliAuthStatus,
+  BackupPreview,
+  ExportedFile,
+  RestoredBackup,
+  RestoreTarget,
   CommandErrorShape,
   CloudAiAction,
   LibrarySetup,
@@ -366,4 +370,24 @@ export function openRecallItem(itemId: string, url: string, generationId?: strin
 
 export function openLibraryItem(itemId: string, url: string): Promise<{ recorded: boolean }> {
   return openAndRecord(url, () => invoke("record_library_item_open", { itemId }));
+}
+
+export function exportBookmarkFile(): Promise<ExportedFile | null> {
+  return invokeSafely("export_bookmark_file");
+}
+
+export function exportLocalBackup(): Promise<ExportedFile | null> {
+  return invokeSafely("export_local_backup");
+}
+
+export function previewLocalBackup(): Promise<BackupPreview | null> {
+  return invokeSafely("preview_local_backup");
+}
+
+export async function restoreLocalBackup(token: string, target: RestoreTarget): Promise<RestoredBackup | null> {
+  try {
+    return await invoke<RestoredBackup | null>("restore_local_backup", { token, target });
+  } catch (error) {
+    throw normalizeCommandError(error);
+  }
 }

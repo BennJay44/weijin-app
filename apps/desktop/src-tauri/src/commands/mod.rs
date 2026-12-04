@@ -1,3 +1,4 @@
+pub(crate) mod backup;
 mod sync;
 
 use std::{collections::BTreeMap, sync::Arc};
@@ -35,6 +36,7 @@ pub struct AppState {
     analysis: Arc<AnalysisService>,
     sync: sync::SyncCoordinator,
     database: Database,
+    backup: tokio::sync::Mutex<Option<backup::ReviewedBackup>>,
 }
 
 impl AppState {
@@ -56,6 +58,7 @@ impl AppState {
             analysis,
             sync: sync::SyncCoordinator::new(database.sync_history()),
             database,
+            backup: Default::default(),
         }
     }
 }

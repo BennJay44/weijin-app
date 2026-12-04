@@ -5,6 +5,7 @@ import { RecallCard } from "./features/feed/RecallCard";
 import { RecallDetailPanel } from "./features/feed/RecallDetailPanel";
 import { useFeedVisibility } from "./features/feed/useFeedVisibility";
 import { LibraryPage } from "./features/library/LibraryPage";
+import { BackupPanel } from "./features/settings/BackupPanel";
 import {
   AUTO_SYNC_INTERVAL_MS,
   isAutoSyncDue,
@@ -895,6 +896,15 @@ export function App() {
     }
   };
 
+  async function handleLibraryRestored() {
+    setAiSettings(null);
+    setLibraryRevision((value) => value + 1);
+    await Promise.all([
+      loadFeed(),
+      getAiSettings().then(setAiSettings).catch(() => undefined),
+    ]);
+  }
+
   async function handleDemoChange(enabled: boolean) {
     setDemoPending(true);
     setErrorMessage(null);
@@ -1153,6 +1163,8 @@ export function App() {
                 />
               </div>
             </section>
+
+            <BackupPanel onLibraryRestored={handleLibraryRestored} />
 
             <section className="settings-section" aria-labelledby="ai-title">
               <div className="settings-section-heading">

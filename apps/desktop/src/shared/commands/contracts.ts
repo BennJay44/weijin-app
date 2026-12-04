@@ -211,3 +211,23 @@ export type AnalysisCardUpdateView = {
   tags: string[];
   analysisQuality: AnalysisQuality;
 };
+
+export type BackupSummary = {
+  version: number;
+  createdAt: string;
+  items: number;
+  memberships: number;
+  feedback: number;
+  analyses: number;
+};
+
+export type BackupPreview = {
+  token: string;
+  fileName: string;
+  canRestoreHere: boolean;
+  summary: BackupSummary;
+};
+
+export type ExportedFile = { fileName: string; items: number };
+export type RestoreTarget = "current_library" | "separate_database";
+export type RestoredBackup = { items: number; fileName: string | null };

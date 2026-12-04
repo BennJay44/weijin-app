@@ -7,6 +7,10 @@ import {
   analyzeRecallItem,
   getAnalysisCardUpdates,
   getAnalysisQueueStatus,
+  exportBookmarkFile,
+  exportLocalBackup,
+  previewLocalBackup,
+  restoreLocalBackup,
   getAiSettings,
   getBilibiliAuthStatus,
   getFeed,
@@ -48,6 +52,27 @@ const mockedInvoke = vi.mocked(invoke);
 beforeEach(() => {
   mockedOpenUrl.mockReset();
   mockedInvoke.mockReset();
+});
+
+describe("数据与备份命令", () => {
+  it("本机选择文件，前端恢复时只提交预览令牌和目标类型", async () => {
+    mockedInvoke.mockResolvedValueOnce(null).mockResolvedValueOnce(null)
+      .mockResolvedValueOnce({ token: "preview-token", canRestoreHere: false })
+      .mockResolvedValueOnce({ fileName: "独立库.sqlite3", items: 1 });
+
+    await expect(exportBookmarkFile()).resolves.toBeNull();
+    await expect(exportLocalBackup()).resolves.toBeNull();
+    const preview = await previewLocalBackup();
+    expect(preview).toMatchObject({ canRestoreHere: false });
+    await expect(restoreLocalBackup(preview!.token, "separate_database"))
+      .resolves.toEqual({ fileName: "独立库.sqlite3", items: 1 });
+    expect(mockedInvoke.mock.calls).toEqual([
+      ["export_bookmark_file"],
+      ["export_local_backup"],
+      ["preview_local_backup"],
+      ["restore_local_backup", { token: "preview-token", target: "separate_database" }],
+    ]);
+  });
 });
 
 describe("AI 控制与体验示例", () => {
