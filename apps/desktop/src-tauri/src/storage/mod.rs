@@ -62,7 +62,7 @@ impl Database {
         Ok(Self { pool })
     }
 
-    pub(crate) async fn close_for_backup(self) {
+    pub(crate) async fn close(self) {
         self.pool.close().await;
     }
 

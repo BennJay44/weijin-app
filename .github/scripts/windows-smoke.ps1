@@ -95,7 +95,11 @@ if (-not (Test-Path -LiteralPath $marker) -or
 }
 Assert-AppStarts
 Assert-Database
-Invoke-Installer (Join-Path $installDir 'uninstall.exe') '/S'
+# Run a temporary copy synchronously so NSIS can remove the installed uninstaller.
+$uninstaller = Join-Path $env:RUNNER_TEMP 'weijin-smoke-uninstall.exe'
+Copy-Item -LiteralPath (Join-Path $installDir 'uninstall.exe') -Destination $uninstaller
+Invoke-Installer $uninstaller "/S _?=$installDir"
+Remove-Item -LiteralPath $uninstaller
 if (Test-Path -LiteralPath $exe) { throw 'Uninstall left the executable in place.' }
 if (-not (Test-Path -LiteralPath $marker)) { throw 'Uninstall removed the user profile.' }
 

@@ -338,7 +338,7 @@ async fn restore_separate(path: &Path, snapshot: &Snapshot) -> Result<(), Backup
     drop(file);
     let db = Database::connect(&staged.0).await?;
     let result = db.restore_snapshot(snapshot).await;
-    db.close_for_backup().await;
+    db.close().await;
     result?;
     staged.publish(path)
 }
@@ -399,7 +399,7 @@ mod tests {
         restore_separate(&path, &original).await.unwrap();
         let opened = Database::connect(&path).await.unwrap();
         assert_eq!(opened.backup_snapshot().await.unwrap().summary().items, 0);
-        opened.close_for_backup().await;
+        opened.close().await;
         let before = fs::read(&path).unwrap();
         assert!(matches!(
             restore_separate(&path, &original).await,

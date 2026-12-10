@@ -685,7 +685,7 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(exposure_label, "watch_later_unfinished");
-        upgraded.close_for_backup().await;
+        upgraded.close().await;
         std::fs::remove_file(path).unwrap();
     }
 

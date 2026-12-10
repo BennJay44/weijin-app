@@ -1475,6 +1475,10 @@ mod tests {
         assert_eq!(saved.overview.as_deref(), Some("来自标题的线索"));
         assert!(saved.key_points.is_empty());
 
+        drop(service);
+        drop(repo);
+        database.close().await;
+
         let reopened = Database::connect(&path).await.unwrap();
         let restored = AnalysisService::new(
             Arc::new(reopened.analysis_repository()),
@@ -1489,10 +1493,7 @@ mod tests {
             Err(AnalysisServiceError::PrivacyConsentRequired)
         ));
         drop(restored);
-        drop(reopened);
-        drop(service);
-        drop(repo);
-        drop(database);
+        reopened.close().await;
         std::fs::remove_file(path).unwrap();
     }
 

@@ -724,7 +724,7 @@ mod tests {
         let ordered_ids =
             |feed: &FeedView| feed.items.iter().map(|i| i.id.clone()).collect::<Vec<_>>();
         drop(service);
-        drop(database);
+        database.close().await;
 
         let database = Database::connect(&path).await.unwrap();
         let service = FeedService::new(Arc::new(database.repository()));
@@ -745,7 +745,7 @@ mod tests {
         assert_eq!(next_day.local_day, tomorrow);
         assert_ne!(next_day.generation_id, replaced.generation_id);
         drop(service);
-        drop(database);
+        database.close().await;
         std::fs::remove_file(path).unwrap();
     }
 
